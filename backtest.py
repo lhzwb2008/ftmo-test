@@ -416,16 +416,25 @@ def compute_entry_trend_pass_series(df, config):
     return ok
 
 
-def find_half_day_skip_dates(minute_df):
+def find_half_days(minute_df):
     """
-    与实盘 is_trading_day 一致：半交易日及其下一交易日不交易。
     半日判定：13:05 之后成交量不足全天 20%（正常日约 40%+；部分数据源半日午后仍有零星成交记录，不能只看最后一根 K）。
     """
     vol = minute_df['Volume'].astype(float)
     day_vol = vol.groupby(minute_df['Date']).sum()
     pm_vol = vol.where(minute_df['Time'] > '13:05', 0.0).groupby(minute_df['Date']).sum()
-    dates = sorted(day_vol.index)
-    half = {d for d in dates if day_vol[d] > 0 and pm_vol[d] / day_vol[d] < 0.2}
+    return {d for d in day_vol.index if day_vol[d] > 0 and pm_vol[d] / day_vol[d] < 0.2}
+
+
+def find_half_day_skip_dates(minute_df, skip_next_day=True):
+    """
+    与实盘 is_trading_day 一致：半交易日及其下一交易日不交易。
+    skip_next_day=False 时只跳过半日本身（下一交易日的 sigma 改用前一个完整交易日，见 sigma_skip_half_days）。
+    """
+    half = find_half_days(minute_df)
+    if not skip_next_day:
+        return half
+    dates = sorted(minute_df['Date'].unique())
     after_half = {dates[i + 1] for i, d in enumerate(dates[:-1]) if d in half}
     return half | after_half
 
@@ -1445,8 +1454,11 @@ def run_backtest(config):
     # 用全样本日收盘计算日频趋势特征（不修改 CSV）；回测窗口截断后再按 Date 合并
     trend_feat_df = compute_daily_trend_features(price_df)
     today = datetime.now().date()
+    # trade_after_half_day=True：半日后一天照常交易，sigma 跳过半日、用前一个完整交易日
+    trade_after_half_day = config.get('trade_after_half_day', False)
+    half_days = {d for d in find_half_days(price_df) if d != today}
     half_day_skip_dates = (
-        {d for d in find_half_day_skip_dates(price_df) if d != today}
+        {d for d in find_half_day_skip_dates(price_df, skip_next_day=not trade_after_half_day) if d != today}
         if config.get('skip_half_trading_days', True) else set()
     )
     
@@ -1536,7 +1548,14 @@ def run_backtest(config):
     # 重要修复：确保rolling基于实际交易日而不是日历日
     # 对于周一或节假日后的第一个交易日，应该使用前一个交易日的数据
     # 这里使用实际存在的交易日进行rolling计算
-    sigma = pivot.rolling(window=lookback_days, min_periods=lookback_days).mean().shift(1)
+    if trade_after_half_day and half_days:
+        # 半日午后缺数据：rolling 只用完整交易日，再把结果按下一个交易日对齐（半日本身仍跳过）
+        full = pivot[~pivot.index.isin(half_days)]
+        full_sigma = full.rolling(window=lookback_days, min_periods=lookback_days).mean()
+        # method='ffill' 只给半日这一行补值；完整交易日自身缺失的分钟仍保持 NaN，与默认口径一致
+        sigma = full_sigma.reindex(pivot.index, method='ffill').shift(1)
+    else:
+        sigma = pivot.rolling(window=lookback_days, min_periods=lookback_days).mean().shift(1)
     
     # 对于lookback_days=1的情况，特殊处理：直接使用前一个交易日的数据
     if lookback_days == 1:
