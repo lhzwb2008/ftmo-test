@@ -42,7 +42,7 @@ FUNDED_HARD_SL_PCT = 0.95  # 单笔硬止损占起始资金的百分比；0=不�
 MIN_LOT = 0.01  # minimum 模式的目标手数；品种最小手更大时 EA 改开最小手
 EA_HEARTBEAT_MAX_AGE_SECONDS = 60  # EA 每 5 秒写一次 ea_account，超过这个时间视为 EA 没在运行
 EA_FILE = "SQLiteSignalEA_aqua_paylater.mq5"
-EXPECTED_EA_BUILD = "2026-11-14a 免配置+日盈帽由EA按真实权益执行并回写"
+EXPECTED_EA_BUILD = "2026-12-01a 持仓不足2分钟不主动平仓"
 
 # 风控比例（Aqua Pay Later：Challenge 目标 3%、无日亏、硬止损 0.95%；Funded 无目标、日亏 3%、硬止损 0.95%、日盈帽默认 $1100）
 # balance=指定余额止盈：风控与 Funded 相同，另指定一条余额线。到达后走现有考核止盈（券商止盈 + 永久停开仓），不用改 EA

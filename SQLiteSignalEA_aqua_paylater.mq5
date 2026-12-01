@@ -5,13 +5,16 @@
 #property copyright "Copyright 2024"
 #property link      ""
 #property version   "1.04"
-#define   EA_BUILD   "2026-11-14a 免配置+日盈帽由EA按真实权益执行并回写"  // 每次改 EA 逻辑时同步更新日期和说明
+#define   EA_BUILD   "2026-12-01a 持仓不足2分钟不主动平仓"  // 每次改 EA 逻辑时同步更新日期和说明
 // 杠杆、起始资金、单笔硬止损、最小手模式、绑定账户全部由 simulate 写入 sim_config；EA inputs 保持默认即可，无需修改
 #property strict
 
 // 考核止盈挂单在官方线基础上多留的滑点（最小价位个数）
 #define   PASS_TP_SLIP_TICKS  5
 #define   MIN_MODE_LOTS       0.01   // minimum 模式目标手数；品种最小手更大时改开最小手
+// AquaFunded 把持仓不足 2 分钟的交易算 tick scalping，盈利会被扣除（2026-10-26 被扣过一笔 34 秒的）。
+// 日盈帽、CLOSE/反手信号、考核止盈都等持仓满这个秒数再平；单笔硬止损和日亏线不受限制。多留 10 秒余量
+#define   MIN_HOLD_SECONDS    130
 
 // 添加必要的权限声明
 #property script_show_inputs
@@ -64,6 +67,10 @@ long     last_tracked_position_id = 0; // 上一tick跟踪的持仓 ID（查平�
 int      ea_close_seq = 0;            // 外部平仓序号（递增），simulate 据此发现硬止损平仓
 bool     internal_close_pending = false; // EA 自己执行了平仓（CLOSE信号/反手/日亏全平），下次持仓消失不算外部平仓
 
+//--- 推迟平仓：持仓不足 MIN_HOLD_SECONDS 时记下平仓请求，满时间后再平（GV 持久化，重载 EA 不丢）
+bool     close_pending = false;
+string   close_pending_why = "";
+
 //--- 前向声明（MQL5 要求先声明后使用）
 string DailyGVName(string suffix);
 double DailyLossLimitUSD();
@@ -84,6 +91,9 @@ void   EnterPassHalt(string why);
 double CalcPassTPPrice(ENUM_POSITION_TYPE type, double lots, double open_price, double pos_float, double close_cost);
 double EstimateCloseCost(long position_id);
 void   DailyProfitCapCheck();
+void   CloseAllPositions();
+void   RequestCloseAll(string why);
+void   ProcessPendingClose();
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                    |
@@ -154,6 +164,14 @@ int OnInit()
         ea_close_seq = (int)GlobalVariableGet(DailyGVName("close_seq"));
     else if(GlobalVariableCheck(LegacyGVName("close_seq")))
         ea_close_seq = (int)GlobalVariableGet(LegacyGVName("close_seq"));
+
+    // 重载前有推迟中的平仓：simulate 已当作空仓，不恢复的话这笔仓位会一直留着
+    if(GlobalVariableCheck(DailyGVName("close_pend")) && GlobalVariableGet(DailyGVName("close_pend")) > 0.5)
+    {
+        close_pending = true;
+        close_pending_why = "重载前未完成的推迟平仓";
+        Print("⏳ 恢复推迟平仓：持仓满 ", MIN_HOLD_SECONDS, " 秒后平掉");
+    }
     
     // 启动时立即检查已有持仓保护性SL（硬止损∩日亏线取更紧）
     EnsureStopLosses();
@@ -180,6 +198,8 @@ void OnTimer()
     }
     CheckBalanceOperations();
     WriteAccountHeartbeat();
+    // tick 稀疏时也能按时执行推迟的平仓
+    ProcessPendingClose();
 }
 
 //+------------------------------------------------------------------+
@@ -205,6 +225,7 @@ void OnTick()
     // 日内亏损检查逐tick执行（不受节流影响）：真实权益对比触发线，触线立即全平
     DailyRiskCheck();
     DailyProfitCapCheck();
+    ProcessPendingClose();
     ChallengePassCheck();
     // 检测硬止损/服务器SL等外部平仓，并写回 ea_position 供 simulate 镜像
     SyncPositionState();
@@ -586,6 +607,7 @@ void UpdatePassTP()
 {
     static datetime last_fail = 0;
     static ulong    noted_ticket = 0;
+    static ulong    young_noted_ticket = 0;
     if(pass_halted || TimeLocal() - last_fail < 30)
         return;
     int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
@@ -613,6 +635,18 @@ void UpdatePassTP()
                     Print("🎯 无考核通过线，已撤掉持仓 ", ticket, " 的考核止盈");
                 else
                     last_fail = TimeLocal();
+            }
+            continue;
+        }
+
+        // 持仓不足 MIN_HOLD_SECONDS 不挂止盈、也不越线直接平，避免 2 分钟内止盈成交被扣利润
+        int age = (int)(TimeCurrent() - (datetime)PositionGetInteger(POSITION_TIME));
+        if(age < MIN_HOLD_SECONDS)
+        {
+            if(young_noted_ticket != ticket)
+            {
+                young_noted_ticket = ticket;
+                Print("🎯 持仓才 ", age, " 秒，满 ", MIN_HOLD_SECONDS, " 秒后再挂考核止盈");
             }
             continue;
         }
@@ -1035,7 +1069,7 @@ void ProcessSignal(long signal_id, string action)
         {
             // 有空仓，先平仓
             Print("🔄 检测到买入信号，先平掉现有空仓");
-            CloseAllPositions();
+            RequestCloseAll("买入信号平空仓");
             MarkSignalConsumed(signal_id);
             return;
         }
@@ -1067,7 +1101,7 @@ void ProcessSignal(long signal_id, string action)
         {
             // 有多仓，先平仓
             Print("🔄 检测到卖出信号，先平掉现有多仓");
-            CloseAllPositions();
+            RequestCloseAll("卖出信号平多仓");
             MarkSignalConsumed(signal_id);
             return;
         }
@@ -1091,7 +1125,7 @@ void ProcessSignal(long signal_id, string action)
         // 平仓所有持仓
         if(position_type != 0)
         {
-            CloseAllPositions();
+            RequestCloseAll("CLOSE 信号");
             result = true;
         }
         else
@@ -1174,6 +1208,86 @@ void CloseAllPositions()
             }
         }
     }
+}
+
+//+------------------------------------------------------------------+
+//| 本 EA 持仓中最新一笔已持有的秒数（服务器时间）；无持仓返回 -1        |
+//+------------------------------------------------------------------+
+int YoungestPositionAgeSeconds()
+{
+    int youngest = -1;
+    for(int i = PositionsTotal() - 1; i >= 0; i--)
+    {
+        ulong ticket = PositionGetTicket(i);
+        if(!PositionSelectByTicket(ticket) || PositionGetInteger(POSITION_MAGIC) != g_magic)
+            continue;
+        int age = (int)(TimeCurrent() - (datetime)PositionGetInteger(POSITION_TIME));
+        if(age < 0)
+            age = 0;
+        if(youngest < 0 || age < youngest)
+            youngest = age;
+    }
+    return youngest;
+}
+
+void SetClosePending(bool on, string why)
+{
+    close_pending = on;
+    close_pending_why = on ? why : "";
+    GlobalVariableSet(DailyGVName("close_pend"), on ? 1.0 : 0.0);
+}
+
+//+------------------------------------------------------------------+
+//| 主动平仓入口（日盈帽、CLOSE/反手信号）：持仓满 MIN_HOLD_SECONDS 立即平， |
+//| 不满则推迟，由 ProcessPendingClose 到点再平。日亏线、硬止损不走这里。   |
+//+------------------------------------------------------------------+
+void RequestCloseAll(string why)
+{
+    int age = YoungestPositionAgeSeconds();
+    if(age < 0)
+    {
+        if(close_pending)
+            SetClosePending(false, "");
+        return;
+    }
+    if(age >= MIN_HOLD_SECONDS)
+    {
+        CloseAllPositions();
+        if(close_pending)
+            SetClosePending(false, "");
+        return;
+    }
+    if(!close_pending)
+        Print("⏳ ", why, "：持仓才 ", age, " 秒，不足 ", MIN_HOLD_SECONDS,
+              " 秒（AquaFunded 2 分钟内平仓扣利润），推迟 ", MIN_HOLD_SECONDS - age, " 秒再平");
+    SetClosePending(true, why);
+}
+
+//+------------------------------------------------------------------+
+//| 推迟中的平仓：持仓已被止损/日亏线平掉则取消；满时间则平掉           |
+//+------------------------------------------------------------------+
+void ProcessPendingClose()
+{
+    static datetime last_try = 0;
+    if(!close_pending)
+        return;
+    int age = YoungestPositionAgeSeconds();
+    if(age < 0)
+    {
+        Print("ℹ️ 推迟平仓的持仓已不在（止损/日亏线/手动已平），取消推迟平仓");
+        SetClosePending(false, "");
+        return;
+    }
+    if(age < MIN_HOLD_SECONDS)
+        return;
+    // 平仓失败（如休市）时每 5 秒重试一次，避免逐 tick 刷日志
+    if(TimeLocal() - last_try < 5)
+        return;
+    last_try = TimeLocal();
+    Print("⏰ 持仓已满 ", age, " 秒，执行推迟的平仓（", close_pending_why, "）");
+    CloseAllPositions();
+    if(YoungestPositionAgeSeconds() < 0)
+        SetClosePending(false, "");
 }
 
 //+------------------------------------------------------------------+
@@ -1976,10 +2090,10 @@ void DailyProfitCapCheck()
     double day_pnl = equity - daily_anchor;
     if(day_pnl >= g_daily_profit_cap)
     {
-        Print("🛑 !!!!! 达到单日利润上限，立即全平并停止当日开仓 !!!!!");
+        Print("🛑 !!!!! 达到单日利润上限，全平并停止当日开仓（持仓不足 ", MIN_HOLD_SECONDS, " 秒则等满再平）!!!!!");
         Print("🛑 当日浮盈≈$", DoubleToString(day_pnl, 2),
               " 上限=$", DoubleToString(g_daily_profit_cap, 2));
-        CloseAllPositions();
+        RequestCloseAll("日盈帽");
         profit_cap_halted = true;
         GlobalVariableSet(DailyGVName("pcap"), 1.0);
         WriteDailyStatus("daily_profit_cap_halt");
