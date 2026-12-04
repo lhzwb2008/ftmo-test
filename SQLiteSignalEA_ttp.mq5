@@ -5,7 +5,7 @@
 #property copyright "Copyright 2024"
 #property link      ""
 #property version   "1.04"
-#define   EA_BUILD   "2026-11-13 免配置"  // 每次改 EA 逻辑时同步更新日期和说明
+#define   EA_BUILD   "2026-12-04 日盈1000"  // 每次改 EA 逻辑时同步更新日期和说明
 // 杠杆、起始资金、单笔硬止损、最小手模式、绑定账户全部由 simulate 写入 sim_config；EA inputs 保持默认即可，无需修改
 #property strict
 
@@ -45,13 +45,15 @@ bool   g_min_lot_mode = false;       // simulate 写入的最小手模式：固�
 long   g_sim_login = 0;              // simulate 绑定的 MT5 登录号（与本终端不一致则不开仓）
 double g_initial_deposit = 0;        // MT5 历史里第一笔入金，供 simulate 作为起始资金默认值
 double g_challenge_pass_equity = 0;  // simulate 写入的官方考核通过线（0=Funded/关闭）
+double g_daily_profit_cap = 0;      // simulate 下发的单日止盈（美元，0=不启用；Funded 为 1000）
 bool   pass_halted = false;          // 考核已通过则停止开仓，直到通过线写成 0 或 simulate 换新会话
 bool   pass_status_pending = false;  // ea_pass_status 写入失败，待补写
 double signal_size_mult = 1.0;  // 当前信号的开仓手数系数（signals.size_mult，开盘冷清日 0.5）
 
 //--- 日内亏损风控状态（通过 GlobalVariables 持久化，EA 重启不丢失）
 double   daily_anchor = 0.0;          // 日初锚点权益 = max(balance, equity)，比各家官方锚点定义都保守
-bool     daily_halted = false;        // 当日是否已触发日内止损（触发后当日禁止新开仓）
+bool     daily_halted = false;        // 当日是否已停止新开仓（日亏或单日止盈）
+int      daily_halt_kind = 0;         // 0=未停 1=日亏 2=单日止盈
 datetime daily_period_start = 0;      // 当前风控日起点（服务器时间）
 datetime last_status_write = 0;       // 上次写 ea_daily_status 状态表的时间
 
@@ -78,6 +80,8 @@ void   WriteAccountHeartbeat();
 void   CheckBalanceOperations();
 void   UpdatePassTP();
 void   EnterPassHalt(string why);
+void   DailyProfitCheck();
+void   MarkDailyHalted(int kind);
 double CalcPassTPPrice(ENUM_POSITION_TYPE type, double lots, double open_price, double pos_float, double close_cost);
 double EstimateCloseCost(long position_id);
 
@@ -167,6 +171,7 @@ void OnTimer()
         g_initial_deposit = DetectInitialDeposit();
     }
     CheckBalanceOperations();
+    DailyProfitCheck();
     WriteAccountHeartbeat();
 }
 
@@ -192,6 +197,7 @@ void OnTick()
 {
     // 日内亏损检查逐tick执行（不受节流影响）：真实权益对比触发线，触线立即全平
     DailyRiskCheck();
+    DailyProfitCheck();
     ChallengePassCheck();
     // 检测硬止损/服务器SL等外部平仓，并写回 ea_position 供 simulate 镜像
     SyncPositionState();
@@ -321,8 +327,7 @@ bool SlIsPlaceable(ENUM_POSITION_TYPE type, double sl)
 void HaltDailyNewEntries()
 {
     if(daily_halted) return;
-    daily_halted = true;
-    GlobalVariableSet(DailyGVName("halted"), 1.0);
+    MarkDailyHalted(1);
     Print("🛑 余额已不高于日内触发线，停止当日新开仓（保留现有持仓，由净值触线逻辑兜底）");
     Print("🛑 余额=$", DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2),
           " 净值=$", DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2),
@@ -788,6 +793,8 @@ void LoadSimConfig(bool force)
             min_mode = (v >= 0.5);
         else if(key == "daily_loss_percent" && v >= 0)
             g_daily_loss_pct = v;
+        else if(key == "daily_profit_cap" && v >= 0)
+            g_daily_profit_cap = v;
     }
     DatabaseFinalize(req);
 
@@ -803,6 +810,12 @@ void LoadSimConfig(bool force)
               hard > 0 ? "" : (min_mode ? "（最小手模式不挂）" : "（考核阶段不挂）"));
     if(login != g_sim_login)
         Print("🔗 simulate 绑定账户: ", login, (login == AccountInfoInteger(ACCOUNT_LOGIN)) ? "（与本终端一致）" : "（⚠️ 与本终端登录号不一致，不会开仓）");
+    static double shown_profit_cap = -1.0;
+    if(MathAbs(g_daily_profit_cap - shown_profit_cap) >= 0.5)
+    {
+        Print("🔗 单日止盈(simulate): ", g_daily_profit_cap > 0 ? "$" + DoubleToString(g_daily_profit_cap, 2) : "不设");
+        shown_profit_cap = g_daily_profit_cap;
+    }
     g_sim_initial_balance = start;
     g_sim_leverage = lev;
     g_sim_hard_sl_pct = hard;
@@ -984,10 +997,11 @@ void ProcessSignal(long signal_id, string action)
         return;
     }
 
-    // 日内止损已触发：当日禁止一切新开仓，只消费掉开仓信号
+    // 日内止损或单日止盈已触发：当日禁止一切新开仓，只消费掉开仓信号
     if(daily_halted && (action == "BUY" || action == "SELL"))
     {
-        Print("🚫 日内止损已触发，今日不再开仓，忽略信号: ", action);
+        Print("🚫 ", (daily_halt_kind == 2 ? "单日止盈已达到" : "日内止损已触发"),
+              "，今日不再开仓，忽略信号: ", action);
         MarkSignalConsumed(signal_id);
         return;
     }
@@ -1643,6 +1657,45 @@ datetime CurrentDailyPeriodStart()
 }
 
 //+------------------------------------------------------------------+
+//| 停止当日新开仓。kind: 1=日亏 2=单日止盈。重启后从 GV 恢复。        |
+//+------------------------------------------------------------------+
+void MarkDailyHalted(int kind)
+{
+    daily_halted = true;
+    daily_halt_kind = kind;
+    GlobalVariableSet(DailyGVName("halted"), 1.0);
+    GlobalVariableSet(DailyGVName("halt_kind"), (double)kind);
+}
+
+//+------------------------------------------------------------------+
+//| 净值触及单日止盈：全平并停止当日开仓。已触发则继续尝试把仓平掉。   |
+//+------------------------------------------------------------------+
+void DailyProfitCheck()
+{
+    if(g_daily_profit_cap <= 0.0)
+        return;
+    if(daily_anchor <= 0.0)
+        return;
+    if(daily_halted && daily_halt_kind != 2)
+        return;
+    if(daily_halt_kind == 2)
+    {
+        if(GetPositionType() != 0)
+            CloseAllPositions();
+        return;
+    }
+    double day_pnl = AccountInfoDouble(ACCOUNT_EQUITY) - daily_anchor;
+    if(day_pnl < g_daily_profit_cap)
+        return;
+    Print("🛑 !!!!! 达到单日止盈，全平并停止当日开仓 !!!!!");
+    Print("🛑 当日浮盈≈$", DoubleToString(day_pnl, 2),
+          " 止盈=$", DoubleToString(g_daily_profit_cap, 2));
+    CloseAllPositions();
+    MarkDailyHalted(2);
+    WriteDailyStatus("daily_tp");
+}
+
+//+------------------------------------------------------------------+
 //| EA 启动时恢复当日风控状态（GlobalVariables 持久化，重启不丢失）     |
 //+------------------------------------------------------------------+
 void DailyRiskLoadOrReset()
@@ -1658,10 +1711,18 @@ void DailyRiskLoadOrReset()
     {
         daily_anchor = GlobalVariableGet(DailyGVName("anchor"));
         daily_halted = GlobalVariableGet(DailyGVName("halted")) > 0.5;
+        daily_halt_kind = 0;
+        if(daily_halted)
+        {
+            if(GlobalVariableCheck(DailyGVName("halt_kind")))
+                daily_halt_kind = (int)GlobalVariableGet(DailyGVName("halt_kind"));
+            if(daily_halt_kind != 2)
+                daily_halt_kind = 1;
+        }
         daily_period_start = period;
         Print("♻️ 已恢复当日风控状态: 锚点=$", DoubleToString(daily_anchor, 2),
-              " 当日已停止=", daily_halted ? "是" : "否");
-        WriteDailyStatus(daily_halted ? "halted" : "restored");
+              " 当日已停止=", daily_halted ? (daily_halt_kind == 2 ? "日盈" : "日亏") : "否");
+        WriteDailyStatus(daily_halted ? (daily_halt_kind == 2 ? "daily_tp" : "halted") : "restored");
         return;
     }
     DailyRiskNewDay(period);
@@ -1677,10 +1738,12 @@ void DailyRiskNewDay(datetime period)
     double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
     daily_anchor = MathMax(balance, equity);   // 取较大者，比各家官方锚点定义都保守
     daily_halted = false;
+    daily_halt_kind = 0;
     GlobalVariableSet(DailyGVName("day"), (double)period);
     GlobalVariableSet(DailyGVName("anchor"), daily_anchor);
     GlobalVariableSet(DailyGVName("anchor_at"), (double)TimeCurrent());
     GlobalVariableSet(DailyGVName("halted"), 0.0);
+    GlobalVariableSet(DailyGVName("halt_kind"), 0.0);
     Print("🌅 新风控日: 锚点=$", DoubleToString(daily_anchor, 2),
           " 日亏限额=$", DoubleToString(DailyLossLimitUSD(), 2),
           " 触发线权益=$", DoubleToString(DailyTriggerFloor(), 2));
@@ -1713,8 +1776,7 @@ void DailyRiskCheck()
               " 锚点: $", DoubleToString(daily_anchor, 2),
               " 官方限额: $", DoubleToString(DailyLossLimitUSD(), 2));
         CloseAllPositions();
-        daily_halted = true;
-        GlobalVariableSet(DailyGVName("halted"), 1.0);
+        MarkDailyHalted(1);
         WriteDailyStatus("daily_loss_halt");
         return;
     }
@@ -1722,9 +1784,16 @@ void DailyRiskCheck()
     if(!daily_halted)
         UpdateProtectiveSL();
     
-    // 定期写心跳状态，Python 端据此镜像 halted 标志同步记账
+    // 定期写心跳状态，Python 端据此镜像 halted 标志同步记账。已有停止原因时不要覆盖成泛化的 halted。
     if(TimeCurrent() - last_status_write >= 30)
-        WriteDailyStatus(daily_halted ? "halted" : "ok");
+    {
+        string status_reason = "ok";
+        if(daily_halt_kind == 2)
+            status_reason = "daily_tp";
+        else if(daily_halted)
+            status_reason = "halted";
+        WriteDailyStatus(status_reason);
+    }
 }
 
 //+------------------------------------------------------------------+

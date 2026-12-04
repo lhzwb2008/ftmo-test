@@ -32,20 +32,23 @@ load_dotenv(override=True)
 # 交易品种
 SYMBOL = os.environ.get('SYMBOL', 'QQQ.US')
 
-# 资金和风控设置（当前余额、登录号从 EA 心跳读取；起始资金/杠杆/轮次启动时确认，按账户记住上次的值）
+# 资金和风控设置（当前余额、登录号从 EA 心跳读取；起始资金和轮次回车沿用上次。杠杆回车用 DEFAULT_LEVERAGE）
 ACCOUNT_START_BALANCE = None  # 账户起始资金（默认取 MT5 历史第一笔入金）
 INITIAL_CAPITAL = None  # 账户当前金额（EA 心跳里的余额，用于计算全仓盈亏）
 LEVERAGE = None  # 杠杆倍数（启动时确认，写入 sim_config 由 EA 读取）
+DEFAULT_LEVERAGE = 1.0  # 回车即用。上次保存的杠杆只作提示，不自动沿用
 ACCOUNT_LOGIN = None  # 绑定的 MT5 登录号，EA 登录号不一致时拒绝开仓
 CURRENT_PHASE = None  # "1" / "2" / "funded" / "minimum"
 FUNDED_HARD_SL_PCT = 0.0  # 单笔硬止损占起始资金的百分比；0=不挂。考核阶段除注明外不挂
 MIN_LOT = 0.01  # minimum 模式的目标手数；品种最小手更大时 EA 改开最小手
 EA_HEARTBEAT_MAX_AGE_SECONDS = 60  # EA 每 5 秒写一次 ea_account，超过这个时间视为 EA 没在运行
 EA_FILE = "SQLiteSignalEA_ttp.mq5"
-EXPECTED_EA_BUILD = "2026-11-13 免配置"
+EXPECTED_EA_BUILD = "2026-12-04 日盈1000"
 
 # 风控比例（The Trading Pit：两阶段 Phase1 8% / Phase2 5%、日亏 5%；一阶段(1p) 目标 10%、日亏 3%）
 PHASE_PROFIT_TARGET_PCT = {"1p": 0.10, "1": 0.08, "2": 0.05, "funded": -1}  # 各轮次止盈目标比例（负数=禁用止盈）
+# Funded 单日止盈。最佳日不超过这个数，累计净利润到 止盈/0.4 即满足 40% 一致性。考核阶段不下发。
+FUNDED_DAILY_TP = 1000.0
 PROFIT_TARGET_PCT = -1     # 当前轮次止盈比例（启动时根据输入轮次自动设置）
 CHALLENGE_PASS_EQUITY = 0.0        # 官方考核通过线；0=Funded 或未启用。EA 开仓挂券商止盈，空仓且余额过线停止开仓
 
@@ -77,7 +80,8 @@ LAST_STATS_DATE = None  # 上次统计日期
 DAILY_TRADES = []  # 当日交易记录
 
 # 止盈止损状态标志
-DAILY_STOP_TRIGGERED = False  # 当日是否触发了日内止损
+DAILY_STOP_TRIGGERED = False  # 当日是否触发了日内止损或单日止盈
+DAILY_HALT_REASON = ""  # EA 写回的停止原因；daily_tp=单日止盈，其余为日内止损
 PROFIT_TARGET_TRIGGERED = False  # 是否触发了止盈
 DAILY_LOSS_MONITOR_ACTIVE = False  # 日内止损监控是否激活
 FORCE_CLOSE_POSITION = False  # 强制平仓标志（监控线程设置）
@@ -284,7 +288,10 @@ def prompt_capital_settings():
         LEVERAGE = 0.0
         profile_leverage = saved_leverage(profile) or 0
     else:
-        profile_leverage = ask("杠杆倍数（如 4 / 2 / 1.5）", fmt_amount(saved_leverage(profile)) if saved_leverage(profile) else None, parse_positive)
+        previous = saved_leverage(profile)
+        if previous and abs(previous - DEFAULT_LEVERAGE) > 1e-9:
+            print(f"杠杆默认 {fmt_amount(DEFAULT_LEVERAGE)} 倍（上次是 {fmt_amount(previous)}，要沿用请手动输入）")
+        profile_leverage = ask("杠杆倍数（如 4 / 2 / 1.5）", fmt_amount(DEFAULT_LEVERAGE), parse_positive)
         LEVERAGE = profile_leverage
     print(f"交易时间(固定): {TRADING_START_TIME[0]:02d}:{TRADING_START_TIME[1]:02d} - "
           f"{TRADING_END_TIME[0]:02d}:{TRADING_END_TIME[1]:02d}")
@@ -323,7 +330,8 @@ def prompt_capital_settings():
         print("考核通过线: 已关闭。余额已经过线也继续按信号交易，用来补最少交易日")
     else:
         CHALLENGE_PASS_EQUITY = 0.0
-        print("账户止盈: 已禁用（Funded 账户无利润目标，日内止损由 EA 执行）")
+        print("账户总止盈: 已禁用（Funded 无利润目标，日内止损由 EA 执行）")
+        print(f"单日止盈: ${FUNDED_DAILY_TP:.0f}，由 EA 按真实净值执行，触及即平仓并停到次日")
     
     if phase == "minimum":
         print("日内亏损: EA 仍按净值触线平仓（不挂服务器止损单），本脚本只镜像当日停止标志")
@@ -442,6 +450,11 @@ def sim_daily_loss_pct():
     return 3.0 if CURRENT_PHASE == "1p" else 5.0
 
 
+def funded_daily_tp():
+    """Funded 单日止盈；考核阶段不设。"""
+    return FUNDED_DAILY_TP if CURRENT_PHASE == "funded" else 0.0
+
+
 def write_sim_config():
     """EA 需要的全部参数都写进 sim_config（EA 每 3~5 秒重读），EA inputs 不用改。返回写入时间（UTC，供确认 EA 已读取）"""
     if not ACCOUNT_START_BALANCE or ACCOUNT_START_BALANCE <= 0:
@@ -452,6 +465,9 @@ def write_sim_config():
         'min_lot_mode': 1.0 if CURRENT_PHASE == "minimum" else 0.0,
         'hard_sl_risk_percent': float(sim_hard_sl_pct()),
         'daily_loss_percent': float(sim_daily_loss_pct()),
+        'daily_profit_cap': float(funded_daily_tp()),
+        'consistency_pct': 0.0,
+        'consistency_seed': 0.0,
         'account_login': float(ACCOUNT_LOGIN),
         'challenge_pass_equity': float(CHALLENGE_PASS_EQUITY),
         # 每次启动换新会话号，让 EA 清掉上一轮的 pass_halted（minimum 用来在过线后继续交易）
@@ -471,8 +487,11 @@ def write_sim_config():
             print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 已写入 EA 共享配置: 账户 {ACCOUNT_LOGIN} | 起始资金 ${ACCOUNT_START_BALANCE:,.2f}"
                   f" | 最小手模式 {MIN_LOT} 手 | 不挂止损 | 通过线关闭")
         else:
+            extra = ""
+            if funded_daily_tp() > 0:
+                extra = f" | 单日止盈 ${funded_daily_tp():.0f}"
             print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 已写入 EA 共享配置: 账户 {ACCOUNT_LOGIN} | 起始资金 ${ACCOUNT_START_BALANCE:,.2f}"
-                  f" | 杠杆 {LEVERAGE}x | 单笔硬止损 {sim_hard_sl_pct()}%")
+                  f" | 杠杆 {LEVERAGE}x | 单笔硬止损 {sim_hard_sl_pct()}%{extra}")
         if CHALLENGE_PASS_EQUITY > 0:
             print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 已写入考核通过线: ${CHALLENGE_PASS_EQUITY:,.2f}")
         return written_at
@@ -521,20 +540,27 @@ def write_signal_to_sqlite(action, size_mult=1.0):
         return None
 
 def check_ea_daily_halt():
-    """读取 EA 写回的 ea_daily_status 表，返回 EA 端是否已触发当日日内止损。
+    """读取 EA 写回的停止原因。未停止返回空字符串。
 
-    日内止损判定已完全迁移到 MT5 EA 端（真实权益逐tick监控 + broker服务器端SL）。
-    Python 端只镜像该标志：平掉模拟仓位并当日禁止新开仓，保证两边账本长期一致。
+    日内止损和单日止盈都在 MT5 EA 端按真实净值逐 tick 执行。
+    Python 端只镜像该标志：平掉模拟仓位并当日禁止新开仓。
+    daily_tp 是单日止盈，其余非空原因是日内止损。
     """
     try:
         conn = sqlite3.connect(DB_PATH)
-        row = conn.execute("SELECT halted FROM ea_daily_status WHERE id = 1").fetchone()
+        row = conn.execute("SELECT halted, reason FROM ea_daily_status WHERE id = 1").fetchone()
         conn.close()
     except Exception:
-        return False  # 表不存在（EA 未启动或未升级）时视为未触发
-    if not row:
-        return False
-    return bool(row[0])
+        return ""  # 表不存在（EA 未启动或未升级）时视为未触发
+    if not row or not row[0]:
+        return ""
+    return row[1] or "halted"
+
+
+def daily_halt_label(reason):
+    if reason in ("daily_tp", "consistency_cap"):
+        return "单日止盈"
+    return "日内止损"
 
 def check_ea_challenge_pass():
     """读取 EA 写回的 ea_pass_status。考核账户由 EA 判定通过（券商止盈成交后空仓且余额过线）。
@@ -1022,7 +1048,7 @@ def daily_loss_monitor_thread(symbol, position_data):
     注意：盈亏计算包含杠杆
     """
     global DAILY_STOP_TRIGGERED, FORCE_CLOSE_POSITION, DAILY_LOSS_MONITOR_ACTIVE
-    global DAILY_PNL, PROFIT_TARGET_TRIGGERED
+    global DAILY_PNL, PROFIT_TARGET_TRIGGERED, DAILY_HALT_REASON
     global EA_MIRROR_CLOSE, EA_MIRROR_CLOSE_REASON
     
     print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] === 日内止盈止损监控线程已启动 ===")
@@ -1091,13 +1117,15 @@ def daily_loss_monitor_thread(symbol, position_data):
                 
                 # 日内止损由 MT5 EA 端权威执行（真实权益触线即全平）；此处仅镜像 EA 写回的
                 # halted 标志：把模拟仓位按当前价平掉并当日禁止新开仓，保证两边账本一致
-                if check_ea_daily_halt():
-                    print(f"\n[{now.strftime('%Y-%m-%d %H:%M:%S')}] !!!!! [监控线程] EA 端已触发日内止损 !!!!!")
+                halt_reason = check_ea_daily_halt()
+                if halt_reason:
+                    print(f"\n[{now.strftime('%Y-%m-%d %H:%M:%S')}] !!!!! [监控线程] EA 端已触发{daily_halt_label(halt_reason)} !!!!!")
                     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] [监控线程] 同步平掉模拟仓位并停止今日交易（当日盈亏参考: ${current_daily_pnl:.2f}）")
                     
                     with pnl_lock:
                         FORCE_CLOSE_POSITION = True
                         DAILY_STOP_TRIGGERED = True
+                        DAILY_HALT_REASON = halt_reason
                     
                     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] [监控线程] 已设置强制平仓标志")
                     break
@@ -1174,7 +1202,7 @@ def is_trading_day(symbol=None):
 def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MINUTES,
                         trading_start_time=TRADING_START_TIME, trading_end_time=TRADING_END_TIME,
                         max_positions_per_day=MAX_POSITIONS_PER_DAY, lookback_days=LOOKBACK_DAYS):
-    global TOTAL_PNL, DAILY_PNL, LAST_STATS_DATE, DAILY_TRADES, DAILY_STOP_TRIGGERED, PROFIT_TARGET_TRIGGERED
+    global TOTAL_PNL, DAILY_PNL, LAST_STATS_DATE, DAILY_TRADES, DAILY_STOP_TRIGGERED, PROFIT_TARGET_TRIGGERED, DAILY_HALT_REASON
     global DAILY_LOSS_MONITOR_ACTIVE, FORCE_CLOSE_POSITION
     global EA_MIRROR_CLOSE, EA_MIRROR_CLOSE_REASON
     
@@ -1301,7 +1329,12 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
                     DAILY_PNL += pnl
                     TOTAL_PNL += pnl
                 # 记录平仓交易（根据是止盈还是止损区分）
-                action_type = "平仓(止盈)" if PROFIT_TARGET_TRIGGERED else "平仓(止损)"
+                if PROFIT_TARGET_TRIGGERED:
+                    action_type = "平仓(止盈)"
+                elif DAILY_HALT_REASON in ("daily_tp", "consistency_cap"):
+                    action_type = "平仓(日盈)"
+                else:
+                    action_type = "平仓(止损)"
                 DAILY_TRADES.append({
                     "time": now.strftime('%Y-%m-%d %H:%M:%S'),
                     "action": action_type,
@@ -1434,7 +1467,8 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
         # 检查是否是新交易日，如果是则重置今日开仓计数
         if last_date is not None and current_date != last_date:
             positions_opened_today = 0
-            DAILY_STOP_TRIGGERED = False  # 重置日内止损标志
+            DAILY_STOP_TRIGGERED = False  # 重置日内止损/一致性标志
+            DAILY_HALT_REASON = ""
             FORCE_CLOSE_POSITION = False  # 重置强制平仓标志
             # 考核通过是账户级停止，跨日不重置；Funded 没有通过线，这个标志仍按日清掉
             if not (CHALLENGE_PASS_EQUITY > 0 and PROFIT_TARGET_TRIGGERED):
@@ -1483,7 +1517,8 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
                 print("=" * 50)
                 
             DAILY_PNL = 0.0  # 重置当日收益
-            DAILY_STOP_TRIGGERED = False  # 重置日内止损标志
+            DAILY_STOP_TRIGGERED = False  # 重置日内止损/一致性标志
+            DAILY_HALT_REASON = ""
         last_date = current_date
         LAST_STATS_DATE = current_date
 
@@ -2019,7 +2054,7 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
             
             if DAILY_STOP_TRIGGERED:
                 if LOG_VERBOSE:
-                    print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 已触发日内止损，跳过开仓检查")
+                    print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 已触发{daily_halt_label(DAILY_HALT_REASON)}，跳过开仓检查")
                 continue
             
             if CHALLENGE_PASS_EQUITY > 0 and check_ea_challenge_pass():
@@ -2027,10 +2062,12 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] EA 端已达到考核通过线，不再开仓")
                 continue
 
-            # 开仓前实时确认 EA 端日内止损状态，避免监控线程轮询间隙内误开仓造成两边不一致
-            if check_ea_daily_halt():
+            # 开仓前实时确认 EA 端停止状态，避免监控线程轮询间隙内误开仓造成两边不一致
+            halt_reason = check_ea_daily_halt()
+            if halt_reason:
                 DAILY_STOP_TRIGGERED = True
-                print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] EA 端已触发日内止损，今日不再开仓")
+                DAILY_HALT_REASON = halt_reason
+                print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] EA 端已触发{daily_halt_label(halt_reason)}，今日不再开仓")
                 continue
             
                 
