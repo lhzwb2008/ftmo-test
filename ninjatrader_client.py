@@ -160,11 +160,12 @@ def _scan_bytes_for_accounts(data, prefix):
 
 
 def discover_nt8_accounts(prefix, max_age_hours=36, root=None):
-    """读 NinjaTrader 最近的 log/trace，找出当前登录过的账户名。
+    """读 NinjaTrader 最近的 log/trace/outgoing，找出出现过的账户名。
 
     ATI 文件接口不能列举账户。账户一连上，名字会出现在当天日志里。
-    只看最近 max_age_hours 内改过的文件，避免把以前用过、现在已不在列表里的旧账户也选上。
-    数据库里有全部历史账户，故意不扫。
+    只看最近 max_age_hours 内改过的文件。正在追加的日志和 outgoing 里的旧指令
+    仍会带上已经断开的账户，所以这里的结果还不是“当前在线”。
+    数据库里有全部历史账户，故意不扫。在线与否由 query_nt8_cash_values 再确认。
     """
     if not prefix:
         return []
@@ -271,15 +272,17 @@ def claim_nt8_account(account):
     return path
 
 
-def read_nt8_cash_value(account):
-    """用 ATI 的 DLL 读账户现金。文件接口没有这个数，Accounts 标签页上的 Cash Value 走这里。"""
-    if platform.system() != "Windows" or not account:
+_NT8_DLL_CANDIDATES = (
+    r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.Client.dll",
+    r"C:\Program Files (x86)\NinjaTrader 8\bin\NinjaTrader.Client.dll",
+)
+
+
+def _open_nt8_client():
+    """连上 ATI 的 Client DLL。非 Windows、找不到 DLL 或 NT8 未连接时返回 None。"""
+    if platform.system() != "Windows":
         return None
-    candidates = (
-        r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.Client.dll",
-        r"C:\Program Files (x86)\NinjaTrader 8\bin\NinjaTrader.Client.dll",
-    )
-    dll_path = next((path for path in candidates if os.path.isfile(path)), None)
+    dll_path = next((path for path in _NT8_DLL_CANDIDATES if os.path.isfile(path)), None)
     if dll_path is None:
         return None
     try:
@@ -291,36 +294,95 @@ def read_nt8_cash_value(account):
         nt.CashValue.restype = ctypes.c_double
         if nt.Connected(0) != 0:
             return None
-        value = float(nt.CashValue(str(account).encode("ascii")))
-    except (OSError, AttributeError, ValueError):
+        return nt
+    except (OSError, AttributeError):
         return None
-    if value <= 0:
+
+
+def query_nt8_cash_values(accounts):
+    """读这些账户的 Cash Value。
+
+    返回 None：ATI 不可用，调用方不能据此判断账户是否在线。
+    返回 dict：查询成功，只包含现金 > 0 的账户。没连上的账户现金为 0，不会出现在结果里。
+    """
+    nt = _open_nt8_client()
+    if nt is None:
         return None
-    return value
+    found = {}
+    for account in accounts:
+        if not account:
+            continue
+        try:
+            value = float(nt.CashValue(str(account).encode("ascii")))
+        except (OSError, AttributeError, ValueError, UnicodeEncodeError):
+            continue
+        if value > 0:
+            found[account] = value
+    return found
+
+
+def split_live_accounts(found, cash):
+    """cash 来自 query_nt8_cash_values。返回 (在线且现金>0 的名字, 已跳过的名字)。"""
+    if not cash:
+        return [], list(found)
+    live = [name for name in found if cash.get(name, 0) > 0]
+    skipped = [name for name in found if name not in live]
+    return live, skipped
+
+
+def read_nt8_cash_value(account):
+    """用 ATI 的 DLL 读账户现金。文件接口没有这个数，Accounts 标签页上的 Cash Value 走这里。"""
+    if not account:
+        return None
+    cash = query_nt8_cash_values([account])
+    if not cash:
+        return None
+    return cash.get(account)
+
+
+def _format_account_cash(name, cash):
+    value = cash.get(name) if cash else None
+    if not value:
+        return name
+    return "%s（现金 $%.2f）" % (name, value)
 
 
 def choose_nt8_account(prefix):
-    """有账户前缀时，从 NinjaTrader 日志自动领一个还没被占用的账户。领不到再手填。"""
+    """有账户前缀时，从日志里的名字中领一个当前有现金、且没被占用的账户。领不到再手填。"""
     if prefix:
         found = discover_nt8_accounts(prefix)
-        if found:
-            free = [name for name in found if not _locked_by_other(name)]
-            busy = [(name, _locked_by_other(name)) for name in found if _locked_by_other(name)]
-            if free:
-                chosen = free[0]
-                others = "、".join(free[1:])
-                print("从 NinjaTrader 读到 %d 个 %s 账户，本窗口自动使用 %s" % (len(found), prefix, chosen))
-                if others:
-                    print("再开一个窗口会自动用剩下的: %s" % others)
-                if busy:
-                    print("已在跑、跳过: " + "、".join("%s（pid %s）" % (name, pid) for name, pid in busy))
-                claim_nt8_account(chosen)
-                return chosen
-            print("读到的账户都已有程序在跑: " + "、".join(
-                "%s（pid %s）" % (name, pid) for name, pid in busy))
-        else:
+        if not found:
             print("没有在 %s 最近的日志里找到 %s 开头的账户（请先在 NinjaTrader 连上账户）。" % (nt8_data_dir(), prefix))
             print("改为手动输入。")
+        else:
+            cash = query_nt8_cash_values(found)
+            if cash is None:
+                print("日志里见过这些 %s 账户，但 ATI 读不到现金，无法确认哪个还连着，改为手动输入。" % prefix)
+                print("日志里的名字: " + "、".join(found))
+            else:
+                live, skipped = split_live_accounts(found, cash)
+                if skipped:
+                    print("这些账户在最近日志里出现过，但当前现金为 0（未连接），已跳过: " + "、".join(skipped))
+                if not live:
+                    print("日志里的 %s 账户当前都没连上，改为手动输入。" % prefix)
+                else:
+                    free = [name for name in live if not _locked_by_other(name)]
+                    busy = [(name, _locked_by_other(name)) for name in live if _locked_by_other(name)]
+                    if free:
+                        chosen = free[0]
+                        others = "、".join(_format_account_cash(name, cash) for name in free[1:])
+                        print(
+                            "从 NinjaTrader 读到 %d 个在线 %s 账户，本窗口自动使用 %s"
+                            % (len(live), prefix, _format_account_cash(chosen, cash))
+                        )
+                        if others:
+                            print("再开一个窗口会自动用剩下的: " + others)
+                        if busy:
+                            print("已在跑、跳过: " + "、".join("%s（pid %s）" % (name, pid) for name, pid in busy))
+                        claim_nt8_account(chosen)
+                        return chosen
+                    print("在线账户都已有程序在跑: " + "、".join(
+                        "%s（pid %s）" % (name, pid) for name, pid in busy))
 
     while True:
         try:
@@ -332,6 +394,11 @@ def choose_nt8_account(prefix):
             continue
         if prefix and not account.upper().startswith(prefix.upper()):
             confirm = input("警告: 该账户名不以 %s 开头。仍要继续? (yes/no): " % prefix).strip().lower()
+            if confirm not in ("y", "yes"):
+                continue
+        cash = query_nt8_cash_values([account])
+        if cash is not None and account not in cash:
+            confirm = input("警告: 读不到 %s 的现金，NinjaTrader 里可能没连这个账户。仍要继续? (yes/no): " % account).strip().lower()
             if confirm not in ("y", "yes"):
                 continue
         other = _locked_by_other(account)

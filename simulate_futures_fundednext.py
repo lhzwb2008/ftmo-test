@@ -39,7 +39,8 @@
 
 运行：Windows + NinjaTrader 8（开启 ATI）+ longport_data_service.py
   启动顺序：longport_data_service.py → NinjaTrader 连好账户并开 ATI → 本程序
-  启动后自动领取一个还没被占用的 FNFT 账户（两个窗口会各领一个）。
+  启动后自动领取一个还没被占用、且当前能读到现金的 FNFT 账户（两个窗口会各领一个）。
+  日志或 outgoing 里残留的旧账户名现金为 0，会跳过。
   然后选择轮次：1=挑战，2=funded。规模默认 50K，余额读 NinjaTrader 的 Cash Value。
   ATI 查不到持仓，只能空仓时重启。
 """
