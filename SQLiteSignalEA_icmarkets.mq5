@@ -4,8 +4,9 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2024"
 #property link      ""
-#property version   "1.03"
-#define   EA_BUILD   "2026-10-27 R+开盘冷清半仓(size_mult)"  // 每次改 EA 逻辑时同步更新日期和说明
+#property version   "1.04"
+#define   EA_BUILD   "2026-12-15 免配置"  // 每次改 EA 逻辑时同步更新日期和说明；须与 simulate_icmarkets.py 的 EXPECTED_EA_BUILD 一致
+// 杠杆、绑定账户由 simulate 写入 sim_config；EA inputs 保持默认，不用再改 Leverage
 #property strict
 
 // 添加必要的权限声明
@@ -18,7 +19,6 @@
 input string   DBPath = "trading_signals_icmarkets.db";     // SQLite数据库文件名
 input bool     UseCommonPath = true;                   // 使用通用目录（推荐）
 input int      MagicNumber = 20241228;                 // 魔术数字
-input double   Leverage = 2.0;                        // 杠杆倍数
 input double   RiskPercent = 100.0;                    // 使用余额百分比(%)
 input int      CheckIntervalSeconds = 1;               // 检查间隔（秒）
 input int      PreMarketCleanupHour = 9;               // 开盘前清仓：美东时间小时（与 Python 策略一致）
@@ -30,6 +30,9 @@ CTrade trade;
 datetime last_check_time = 0;
 int db_handle = INVALID_HANDLE;
 double signal_size_mult = 1.0;  // 当前信号的开仓手数系数（signals.size_mult，开盘冷清日 0.5）
+double g_sim_initial_balance = 0;    // simulate 写入的账户余额快照（0=未读到，不开仓）
+double g_sim_leverage = 0;           // simulate 写入的杠杆（0=未读到，不开仓）
+long   g_sim_login = 0;              // simulate 绑定的 MT5 登录号（与本终端不一致则不开仓）
 datetime last_cleanup_us_date = 0;
 bool last_terminal_connected = true;
 
@@ -193,9 +196,19 @@ int OnInit()
     EventSetTimer(CheckIntervalSeconds);
     
     LogTimeDiagnostics();
-    
+
+    Print("👤 MT5 账户: ", AccountInfoInteger(ACCOUNT_LOGIN), " @ ", AccountInfoString(ACCOUNT_SERVER),
+          " 余额=$", DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2));
+    LoadSimConfig(true);
+    string cfg_why = "";
+    if(SimConfigReady(cfg_why))
+        Print("🔗 已读取 simulate 配置: 余额 $", DoubleToString(g_sim_initial_balance, 2),
+              " | 杠杆 ", DoubleToString(g_sim_leverage, 1), "x | 账户 ", g_sim_login);
+    else
+        Print("⏳ 等待 simulate 下发配置（", cfg_why, "）。在此之前只写心跳、不开仓，启动 simulate 后自动生效");
+    WriteAccountHeartbeat();
+
     Print("✅ EA初始化成功");
-    Print("💰 杠杆: ", Leverage, "倍");
     Print("📊 使用余额: ", RiskPercent, "%");
     
     return(INIT_SUCCEEDED);
@@ -246,6 +259,14 @@ void OnTimer()
 
     PreMarketCleanup();
     CheckDatabaseSignals();
+
+    static datetime last_heartbeat = 0;
+    if(TimeLocal() - last_heartbeat >= 5)
+    {
+        last_heartbeat = TimeLocal();
+        LoadSimConfig(false);
+        WriteAccountHeartbeat();
+    }
 }
 
 //+------------------------------------------------------------------+
@@ -301,14 +322,14 @@ bool OpenDatabase()
     Print("🔍 当前终端目录: ", TerminalInfoString(TERMINAL_DATA_PATH));
     Print("🔍 通用数据目录: ", TerminalInfoString(TERMINAL_COMMONDATA_PATH));
     
-    // 方式1: 尝试读写模式
+    // 方式1: 尝试读写模式（文件不存在则创建，EA 可以先于 simulate 启动并写心跳）
     if(UseCommonPath)
     {
-        db_handle = DatabaseOpen(DBPath, DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON);
+        db_handle = DatabaseOpen(DBPath, DATABASE_OPEN_READWRITE | DATABASE_OPEN_CREATE | DATABASE_OPEN_COMMON);
     }
     else
     {
-        db_handle = DatabaseOpen(DBPath, DATABASE_OPEN_READWRITE);
+        db_handle = DatabaseOpen(DBPath, DATABASE_OPEN_READWRITE | DATABASE_OPEN_CREATE);
     }
     
     if(db_handle == INVALID_HANDLE)
@@ -349,12 +370,132 @@ bool OpenDatabase()
 }
 
 //+------------------------------------------------------------------+
+bool SimTableExists(string name)
+{
+    long n = 0;
+    int req = DatabasePrepare(db_handle, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '" + name + "'");
+    if(req == INVALID_HANDLE)
+        return false;
+    if(DatabaseRead(req))
+        DatabaseColumnLong(req, 0, n);
+    DatabaseFinalize(req);
+    return n > 0;
+}
+
+//+------------------------------------------------------------------+
+//| 读 simulate 下发的账户配置。读失败时保持上一次的值，不能清零       |
+//+------------------------------------------------------------------+
+void LoadSimConfig(bool force)
+{
+    static datetime last_load = 0;
+    if(db_handle == INVALID_HANDLE)
+        return;
+    if(!force && TimeLocal() - last_load < 3)
+        return;
+    last_load = TimeLocal();
+    if(!SimTableExists("sim_config"))
+        return;
+
+    int req = DatabasePrepare(db_handle,
+        "SELECT key, value FROM sim_config WHERE key IN ('account_start_balance', 'leverage', 'account_login')");
+    if(req == INVALID_HANDLE)
+        return;
+    double start = g_sim_initial_balance, lev = g_sim_leverage;
+    long login = g_sim_login;
+    bool saw_leverage = false;
+    while(DatabaseRead(req))
+    {
+        string key = "";
+        double v = 0;
+        if(!DatabaseColumnText(req, 0, key) || !DatabaseColumnDouble(req, 1, v))
+            continue;
+        if(key == "account_start_balance" && v > 0)
+            start = v;
+        else if(key == "leverage" && v > 0)
+        {
+            lev = v;
+            saw_leverage = true;
+        }
+        else if(key == "account_login" && v > 0)
+            login = (long)MathRound(v);
+    }
+    DatabaseFinalize(req);
+
+    if(MathAbs(start - g_sim_initial_balance) >= 0.005)
+        Print("🔗 余额快照(simulate): $", DoubleToString(start, 2));
+    if(saw_leverage && MathAbs(lev - g_sim_leverage) >= 0.0001)
+        Print("🔗 杠杆(simulate): ", DoubleToString(lev, 1), "x");
+    if(login != g_sim_login)
+        Print("🔗 simulate 绑定账户: ", login, (login == AccountInfoInteger(ACCOUNT_LOGIN)) ? "（与本终端一致）" : "（⚠️ 与本终端登录号不一致，不会开仓）");
+    g_sim_initial_balance = start;
+    g_sim_leverage = lev;
+    g_sim_login = login;
+}
+
+bool SimConfigReady(string &why)
+{
+    if(g_sim_initial_balance <= 0) { why = "缺余额"; return false; }
+    if(g_sim_leverage <= 0) { why = "缺杠杆"; return false; }
+    if(g_sim_login <= 0) { why = "缺绑定账户"; return false; }
+    if(g_sim_login != AccountInfoInteger(ACCOUNT_LOGIN))
+    {
+        why = "simulate 绑定账户 " + IntegerToString(g_sim_login) + " 与本终端 " + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + " 不一致";
+        return false;
+    }
+    why = "";
+    return true;
+}
+
+string SqlText(string s)
+{
+    StringReplace(s, "'", "''");
+    return s;
+}
+
+//+------------------------------------------------------------------+
+//| 账户心跳：simulate 启动时据此读取余额/登录号，不用手输              |
+//+------------------------------------------------------------------+
+void WriteAccountHeartbeat()
+{
+    if(db_handle == INVALID_HANDLE)
+        return;
+    if(!DatabaseExecute(db_handle,
+        "CREATE TABLE IF NOT EXISTS ea_account (id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "login INTEGER, server TEXT, company TEXT, name TEXT, currency TEXT, "
+        "balance REAL, equity REAL, initial_deposit REAL, symbol TEXT, ea_build TEXT, "
+        "config_ready INTEGER, config_note TEXT, updated_at TEXT)"))
+        return;
+    string why = "";
+    bool ready = SimConfigReady(why);
+    string sql = StringFormat(
+        "INSERT OR REPLACE INTO ea_account (id, login, server, company, name, currency, balance, equity, "
+        "initial_deposit, symbol, ea_build, config_ready, config_note, updated_at) "
+        "VALUES (1, %I64d, '%s', '%s', '%s', '%s', %.2f, %.2f, %.2f, '%s', '%s', %d, '%s', '%s')",
+        AccountInfoInteger(ACCOUNT_LOGIN),
+        SqlText(AccountInfoString(ACCOUNT_SERVER)),
+        SqlText(AccountInfoString(ACCOUNT_COMPANY)),
+        SqlText(AccountInfoString(ACCOUNT_NAME)),
+        SqlText(AccountInfoString(ACCOUNT_CURRENCY)),
+        AccountInfoDouble(ACCOUNT_BALANCE),
+        AccountInfoDouble(ACCOUNT_EQUITY),
+        0.0, // 不用首笔入金做仓位基准，该列留 0
+        SqlText(_Symbol),
+        SqlText(EA_BUILD),
+        ready ? 1 : 0,
+        SqlText(why),
+        TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS));
+    if(!DatabaseExecute(db_handle, sql))
+        Print("⚠️ 写入 ea_account 失败: ", GetLastError());
+}
+
+//+------------------------------------------------------------------+
 //| 检查数据库信号                                                    |
 //+------------------------------------------------------------------+
 void CheckDatabaseSignals()
 {
     if(db_handle == INVALID_HANDLE)
         return;
+    LoadSimConfig(false);
 
     // 断连期间不处理信号：保留在DB中等重连后执行，避免下单失败被误消费
     // 若断连时间过长，信号会走过期逻辑（IsSignalExpired）或堆积丢弃逻辑，不会乱补单
@@ -473,6 +614,18 @@ void ProcessSignal(long signal_id, string action)
     
     // 检查当前持仓状态
     int position_type = GetPositionType(); // 0=无持仓, 1=多仓, -1=空仓
+
+    // 空仓开新仓才要求配置就绪。已有持仓时的平仓、反手先平，配置没到也照常做
+    if((action == "BUY" || action == "SELL") && position_type == 0)
+    {
+        string cfg_why = "";
+        if(!SimConfigReady(cfg_why))
+        {
+            Print("🚫 simulate 配置未就绪（", cfg_why, "），不开仓，忽略信号: ", action);
+            MarkSignalConsumed(signal_id);
+            return;
+        }
+    }
     
     if(action == "BUY")
     {
@@ -705,6 +858,12 @@ double ApplySizeMult(double lots)
 //+------------------------------------------------------------------+
 double CalculateLotSize()
 {
+    if(g_sim_leverage <= 0)
+    {
+        Print("❌ 未读到 simulate 杠杆，放弃开仓");
+        return 0;
+    }
+
     // 获取账户信息
     double balance = AccountInfoDouble(ACCOUNT_BALANCE);
     double equity = AccountInfoDouble(ACCOUNT_EQUITY);
@@ -779,7 +938,7 @@ double CalculateLotSize()
     }
     
     // 方法2：使用设定的杠杆倍数计算
-    double total_trading_value = risk_amount * Leverage;
+    double total_trading_value = risk_amount * g_sim_leverage;
     double lots_by_leverage = total_trading_value / (price * contract_size);
     
     // 选择两种方法中较小的值（更保守）
@@ -818,7 +977,7 @@ double CalculateLotSize()
     Print("💰 可用保证金: $", DoubleToString(free_margin, 2));
     Print("💰 使用资金: $", DoubleToString(risk_amount, 2), " (", RiskPercent, "%)");
     Print("📊 1手价值: $", DoubleToString(price * contract_size, 2));
-    Print("📊 设定杠杆倍数: ", Leverage, "倍");
+    Print("📊 设定杠杆倍数: ", DoubleToString(g_sim_leverage, 1), "倍（simulate 下发）");
     Print("💰 可交易总价值: $", DoubleToString(total_trading_value, 2));
     Print("📊 最终手数: ", DoubleToString(lots, 2));
     Print("💰 实际持仓价值: $", DoubleToString(position_value, 2));

@@ -32,10 +32,14 @@ load_dotenv(override=True)
 # 交易品种
 SYMBOL = os.environ.get('SYMBOL', 'QQQ.US')
 
-# 资金和风控设置（启动时交互输入账户起始资金与当前金额，自动计算止盈/止损金额）
-ACCOUNT_START_BALANCE = None  # 账户起始资金（启动时输入）
-INITIAL_CAPITAL = None  # 账户当前金额（启动时输入，用于计算全仓盈亏）
-LEVERAGE = None  # 杠杆倍数（启动时手动输入）
+# 资金和风控（IC Markets 实盘，无考核。余额和登录号从 EA 心跳读，启动不询问）
+ACCOUNT_START_BALANCE = None  # 账户余额快照（= 心跳余额；止盈/日亏关闭时只作记录）
+INITIAL_CAPITAL = None  # 仓位基准（EA 心跳里的余额，用于计算全仓盈亏）
+LEVERAGE = 25.0  # 仓位杠杆，固定。写入 sim_config 由 EA 读取；要改倍数只改这里
+ACCOUNT_LOGIN = None  # 绑定的 MT5 登录号，与终端不一致时 EA 不开仓
+EA_HEARTBEAT_MAX_AGE_SECONDS = 60  # EA 约每 5 秒写一次 ea_account，超过这个时间视为 EA 没在运行
+EA_FILE = "SQLiteSignalEA_icmarkets.mq5"
+EXPECTED_EA_BUILD = "2026-12-15 免配置"
 
 # 风控比例（IC Markets 为实盘经纪商，非 prop firm 考试，无官方目标/日亏规则；设为负数保持禁用，可按需启用）
 PROFIT_TARGET_PCT = -1   # 账户止盈目标比例（负数=禁用）
@@ -108,49 +112,66 @@ class Logger:
     def close(self):
         self.log.close()
 
-def prompt_capital_settings():
-    """启动时交互输入账户起始资金、当前金额与杠杆，并按比例自动计算账户止盈/日内止损金额（比例为负时禁用）"""
-    global ACCOUNT_START_BALANCE, INITIAL_CAPITAL, MAX_PROFIT_AMOUNT, MAX_DAILY_LOSS_AMOUNT, LEVERAGE
-    
-    while True:
-        try:
-            start_str = input("请输入账户起始资金（如 100000）: ").strip()
-            current_str = input("请输入账户当前金额（如 100000）: ").strip()
-            start_balance = float(start_str)
-            current_balance = float(current_str)
-            if start_balance <= 0 or current_balance <= 0:
-                print("错误: 金额必须大于 0，请重新输入")
-                continue
-            break
-        except ValueError:
-            print("错误: 输入格式不正确，请输入数字")
-        except EOFError:
-            print("错误: 无法读取输入（非交互环境），程序退出")
-            sys.exit(1)
-    
-    ACCOUNT_START_BALANCE = start_balance
-    INITIAL_CAPITAL = current_balance
+def read_ea_account():
+    """读 EA 心跳 ea_account；没有或读失败返回 None。age 为距今秒数（EA 写的是 TimeGMT，同机比较）"""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.execute("""
+        SELECT login, server, name, currency, balance, equity, initial_deposit, ea_build,
+               config_ready, config_note, updated_at
+        FROM ea_account WHERE id = 1
+        """).fetchone()
+        conn.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    keys = ("login", "server", "name", "currency", "balance", "equity", "initial_deposit", "ea_build",
+            "config_ready", "config_note", "updated_at")
+    info = dict(zip(keys, row))
+    try:
+        beat = datetime.strptime(info["updated_at"], "%Y.%m.%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    info["beat_utc"] = beat
+    info["age"] = (datetime.now(pytz.utc).replace(tzinfo=None) - beat).total_seconds()
+    return info
 
-    while True:
-        try:
-            lev_str = input("请输入杠杆倍数（如 4 / 2 / 1.5）: ").strip()
-            lev = float(lev_str)
-            if lev > 0:
-                LEVERAGE = lev
-                break
-            print("错误: 杠杆必须大于 0，请重新输入")
-        except ValueError:
-            print("错误: 请输入有效数字（如 4）")
-        except EOFError:
-            print("错误: 无法读取输入（非交互环境），程序退出")
-            sys.exit(1)
 
-    print(f"杠杆倍数: {LEVERAGE}x (手动指定)")
-    print(f"⚠️ 提醒: 杠杆不会自动同步到 MT5。请在 EA 输入参数中将 Leverage 手动改为 {LEVERAGE}，否则实盘手数与模拟不一致")
-    print(f"账户起始资金: ${start_balance:.2f}")
-    print(f"账户当前金额: ${current_balance:.2f}")
+def wait_for_ea_account():
+    """等 MT5 EA 写心跳。余额、登录号从这里拿，不用手输"""
+    print(f"\n--- 等待 MT5 EA 心跳（{os.path.abspath(DB_PATH)}）---")
+    printed_at = 0.0
+    while True:
+        info = read_ea_account()
+        if info and info["age"] <= EA_HEARTBEAT_MAX_AGE_SECONDS:
+            return info
+        if time_module.time() - printed_at >= 30:
+            printed_at = time_module.time()
+            if info:
+                print(f"EA 心跳已 {info['age']:.0f} 秒未更新（最后一次: 账户 {info['login']}，EA {info['ea_build']}），继续等待...")
+            else:
+                print(f"尚未收到 EA 心跳。请在 MT5 把 {EA_FILE} 编译为「{EXPECTED_EA_BUILD}」后挂到图表（参数不用改），按 Ctrl+C 退出")
+                print("  若 EA 已挂上仍无心跳：确认与本脚本在同一台机器，且数据库路径一致")
+        time_module.sleep(2)
+
+
+def remind_replace_ea(info):
+    """心跳里的 EA 版本不是本脚本对应的那一版时，提醒重新编译并替换图表上的 EA"""
+    build = (info or {}).get("ea_build") or ""
+    print("\n" + "!" * 60)
+    print("请用 MetaEditor 编译并替换图表上的 EA（inputs 不用改，重载即可）：")
+    print(f"  文件：{EA_FILE}")
+    print(f"  需要版本：{EXPECTED_EA_BUILD}")
+    print(f"  当前心跳：{build or '还没有'}")
+    print("  重载后日志应出现「已读取 simulate 配置」或「等待 simulate 下发配置」")
+    print("!" * 60)
+
+
+def apply_risk_amounts(start_balance, current_balance):
+    """按比例计算账户止盈/日内止损金额（比例为负时禁用）"""
+    global MAX_PROFIT_AMOUNT, MAX_DAILY_LOSS_AMOUNT
     print(f"已有盈亏: ${current_balance - start_balance:+.2f}")
-    
     if PROFIT_TARGET_PCT > 0:
         # 账户止盈金额 = 起始资金 × 目标比例 − 已有盈利 + 余量（起始资金 × TP_BUFFER_PCT，覆盖点差/滑点等损耗）
         tp_buffer = start_balance * TP_BUFFER_PCT
@@ -162,7 +183,7 @@ def prompt_capital_settings():
     else:
         MAX_PROFIT_AMOUNT = -1
         print("账户止盈: 已禁用（PROFIT_TARGET_PCT 为负）")
-    
+
     if DAILY_LOSS_PCT > 0:
         # 日内止损金额 = min(起始资金, 当前金额) × 比例（取较小者更保守）
         MAX_DAILY_LOSS_AMOUNT = min(start_balance, current_balance) * DAILY_LOSS_PCT
@@ -170,6 +191,38 @@ def prompt_capital_settings():
     else:
         MAX_DAILY_LOSS_AMOUNT = -1
         print("日内止损: 已禁用（DAILY_LOSS_PCT 为负）")
+
+
+def load_account_from_ea():
+    """余额和登录号读 EA 心跳；杠杆用脚本里的固定值。止盈/日亏关闭，起始资金就等于当前余额。"""
+    global ACCOUNT_START_BALANCE, INITIAL_CAPITAL, ACCOUNT_LOGIN
+
+    info = wait_for_ea_account()
+    try:
+        login = int(info["login"])
+        current_balance = float(info["balance"])
+    except (TypeError, ValueError):
+        print("错误: EA 心跳里的登录号或余额无法解析，程序退出")
+        sys.exit(1)
+    deposit = float(info["initial_deposit"] or 0)
+    if current_balance <= 0:
+        print(f"错误: EA 心跳余额无效（${current_balance:.2f}），程序退出")
+        sys.exit(1)
+
+    print(f"MT5 账户: {login} @ {info['server']}（{info['name']}）")
+    print(f"当前余额: ${current_balance:,.2f}  净值: ${float(info['equity'] or 0):,.2f} {info['currency']}  | EA {info['ea_build']}")
+    if deposit > 0:
+        print(f"MT5 历史第一笔入金: ${deposit:,.2f}")
+    print(f"杠杆倍数: {LEVERAGE}x（脚本固定，写入 sim_config，EA 自动读取）")
+
+    ACCOUNT_LOGIN = login
+    ACCOUNT_START_BALANCE = current_balance
+    INITIAL_CAPITAL = current_balance
+    print(f"账户起始资金: ${current_balance:.2f}（= 当前余额）")
+    print(f"账户当前金额: ${current_balance:.2f}")
+    apply_risk_amounts(current_balance, current_balance)
+    if (info.get("ea_build") or "") != EXPECTED_EA_BUILD:
+        remind_replace_ea(info)
 
 # SQLite数据库路径 - 使用MT5通用目录
 def get_common_files_dir():
@@ -247,7 +300,7 @@ def ensure_market_data_service_available():
 def init_sqlite_database():
     """启动时清空信号：DROP 后重建 signals 表，删除全部历史行（含 consumed=0），避免 EA 误执行旧信号。"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=5)
         cursor = conn.cursor()
         cursor.execute("DROP TABLE IF EXISTS signals")
         
@@ -274,24 +327,51 @@ def init_sqlite_database():
         print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] SQLite数据库初始化失败: {str(e)}")
 
 def write_sim_config():
-    """把启动时输入的账户起始资金写入 sim_config，EA 据此计算日亏限额/硬止损，无需在 EA inputs 里手动同步。"""
-    if not ACCOUNT_START_BALANCE or ACCOUNT_START_BALANCE <= 0:
-        return
+    """杠杆、余额、登录号写入 sim_config（EA 每几秒重读）。返回写入时间（UTC，供确认 EA 已读取）"""
+    if not ACCOUNT_START_BALANCE or ACCOUNT_START_BALANCE <= 0 or not ACCOUNT_LOGIN:
+        return None
+    values = {
+        'account_start_balance': float(ACCOUNT_START_BALANCE),
+        'leverage': float(LEVERAGE),
+        'account_login': float(ACCOUNT_LOGIN),
+    }
+    written_at = datetime.now(pytz.utc).replace(tzinfo=None)
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=5)
         conn.execute("CREATE TABLE IF NOT EXISTS sim_config (key TEXT PRIMARY KEY, value REAL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("INSERT OR REPLACE INTO sim_config (key, value, updated_at) VALUES ('account_start_balance', ?, CURRENT_TIMESTAMP)",
-                     (float(ACCOUNT_START_BALANCE),))
+        conn.executemany("INSERT OR REPLACE INTO sim_config (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                         list(values.items()))
         conn.commit()
         conn.close()
-        print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 已写入 EA 共享配置: 账户起始资金 ${ACCOUNT_START_BALANCE:,.2f}")
+        print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 已写入 EA 共享配置: "
+              f"账户 {ACCOUNT_LOGIN} | 余额 ${ACCOUNT_START_BALANCE:,.2f} | 杠杆 {LEVERAGE}x")
+        return written_at
     except Exception as e:
         print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] 写入 EA 共享配置失败: {str(e)}")
+        return None
+
+
+def wait_for_ea_config(written_at, timeout=30):
+    """等 EA 心跳确认已按新配置就绪；超时只告警不退出（EA 之后读到配置会自动生效）"""
+    if written_at is None:
+        return False
+    deadline = time_module.time() + timeout
+    info = None
+    while time_module.time() < deadline:
+        info = read_ea_account()
+        if info and info["beat_utc"] >= written_at and info["config_ready"]:
+            print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] ✅ EA 已读取配置并就绪（账户 {info['login']}，EA {info['ea_build']}）")
+            return True
+        time_module.sleep(1)
+    note = (info or {}).get("config_note") or "未收到新心跳"
+    print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] ⚠️ {timeout} 秒内 EA 未确认配置（{note}）。"
+          f"EA 未就绪期间不会开仓；请检查 EA 是否挂在账户 {ACCOUNT_LOGIN} 的终端上")
+    return False
 
 def write_signal_to_sqlite(action, size_mult=1.0):
     """将交易信号写入SQLite数据库"""
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=5)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -1732,7 +1812,7 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
                 position_quantity = 1 if signal > 0 else -1
                 entry_price = latest_price
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 开仓信号: {side} {symbol} 入场价: {entry_price}")
-                print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 模拟仓位: ${INITIAL_CAPITAL:.2f} × {LEVERAGE}x = ${INITIAL_CAPITAL * LEVERAGE:.2f}")
+                print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 模拟仓位: ${INITIAL_CAPITAL:.2f} × {LEVERAGE}x = ${INITIAL_CAPITAL * LEVERAGE:.2f}（余额 × 杠杆）")
                 
                 # 记录开仓交易
                 DAILY_TRADES.append({
@@ -1820,7 +1900,7 @@ if __name__ == "__main__":
     print("=" * 60)
     
     print("\n--- 账户资金设置 ---")
-    prompt_capital_settings()
+    load_account_from_ea()
     
     print("版本: 1.0.0")
     print("时间:", get_us_eastern_time().strftime("%Y-%m-%d %H:%M:%S"), "(美东时间)")
@@ -1831,8 +1911,8 @@ if __name__ == "__main__":
     print(f"交易品种: {SYMBOL}")
     print(f"账户起始资金: ${ACCOUNT_START_BALANCE:.2f}")
     print(f"账户当前金额(仓位基准): ${INITIAL_CAPITAL:.2f}")
-    print(f"杠杆倍数: {LEVERAGE}x")
-    print(f"模拟仓位: ${INITIAL_CAPITAL * LEVERAGE:.2f} (初始资金 × 杠杆)")
+    print(f"杠杆倍数: {LEVERAGE}x（写入 sim_config，EA 自动读取）")
+    print(f"模拟仓位: ${INITIAL_CAPITAL * LEVERAGE:.2f} (余额 × 杠杆)")
     print(f"止盈目标: ${MAX_PROFIT_AMOUNT:.2f} ({'已禁用' if MAX_PROFIT_AMOUNT <= 0 else '已启用'})")
     print(f"日内止损: ${MAX_DAILY_LOSS_AMOUNT:.2f} ({'已禁用' if MAX_DAILY_LOSS_AMOUNT <= 0 else '已启用'})")
     print(f"交易时间: {TRADING_START_TIME[0]:02d}:{TRADING_START_TIME[1]:02d} - {TRADING_END_TIME[0]:02d}:{TRADING_END_TIME[1]:02d}")
@@ -1869,7 +1949,7 @@ if __name__ == "__main__":
 
     # 初始化SQLite数据库
     init_sqlite_database()
-    write_sim_config()
+    wait_for_ea_config(write_sim_config())
         
     run_trading_strategy(
         symbol=SYMBOL,
