@@ -66,12 +66,19 @@ def get_us_eastern_time():
     return datetime.now(eastern)
 
 
+def load_longport_config():
+    """longport 5 把 Config.from_env 改成了 from_apikey_env，两边都要能连上。"""
+    if hasattr(Config, "from_env"):
+        return Config.from_env()
+    return Config.from_apikey_env()
+
+
 def create_quote_context():
     max_retries = 5
     retry_delay = 5
     for attempt in range(max_retries):
         try:
-            quote_ctx = QuoteContext(Config.from_env())
+            quote_ctx = QuoteContext(load_longport_config())
             print(f"[{get_us_eastern_time().strftime('%Y-%m-%d %H:%M:%S')}] Longport 行情连接成功")
             return quote_ctx
         except Exception as e:
