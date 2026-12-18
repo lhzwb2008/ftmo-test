@@ -56,6 +56,6 @@
 
 ## 启动与换月
 
-同步更新 `simulate_futures_core.py` 和 `simulate_futures_fundednext.py`。当日开仓前确认 NT8 无仓、无挂单，检查启动日志中 NinjaTrader ATI 已就绪且合约为 `MNQ 03-27`（2026-12-18）。按美东日期在预计到期前 8 个自然日选下一季，早于 [CME 惯例换月日](https://www.cmegroup.com/trading/equity-index/rolldates.html)。旧月持仓继续用原合约发平仓指令，程序不迁移持仓，ATI 写入成功无法确认实际成交。
+同步更新 `simulate_futures_core.py`、`simulate_futures_fundednext.py` 和 `ninjatrader_client.py`。当日开仓前确认 NT8 无仓、无挂单，核对启动日志中的账户、Cash Value 和合约 `MNQ 03-27`（2026-12-18）。按美东日期在预计到期前 8 个自然日选下一季，早于 [CME 惯例换月日](https://www.cmegroup.com/trading/equity-index/rolldates.html)。旧月持仓继续用原合约发平仓指令，程序不迁移持仓。找到 ATI 指令目录只说明目录存在，文件写入成功也无法确认实际成交。
 
 50K 选 1 为挑战，2 为 funded 无帽，3 为 funded $250，4 为 funded $1,500。程序不读取平台出金记录，需自行在首提完成、下一交易日开仓前空仓重启换档。日内重启会清空当日累计盈亏和停手状态。

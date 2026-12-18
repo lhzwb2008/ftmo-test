@@ -232,7 +232,7 @@ def apply_instance_paths(tag):
 
 
 def prompt_instance_identity():
-    """从 NinjaTrader 日志自动领取账户名; 领不到时再手填。tag 由账户名生成。"""
+    """按可用余额筛选账户，多个候选时选择，tag 由账户名生成。"""
     global NT8_ACCOUNT
 
     try:
@@ -246,6 +246,30 @@ def prompt_instance_identity():
     print(f"实例账户: {NT8_ACCOUNT}")
     print(f"实例 tag(自动): {INSTANCE_TAG}")
     return INSTANCE_TAG
+
+
+def _prompt_nt8_cash(account):
+    """仅在 FundedNext 启动时使用。读不到现金时保留重试或明确手填，不用名义规模代替。"""
+    while True:
+        cash = read_nt8_cash_value(account)
+        if cash is not None:
+            return cash, f"NinjaTrader Cash Value（本机 ATI 查询成功，账户 {account}）"
+        print("未取得真实余额，请先核实 NT8 的账户连接、ATI 开关和 Accounts 中的 Cash Value。")
+        try:
+            raw = input(f"{account} 回车重试，或手填已核实的 Cash Value，输入 q 退出: ").strip()
+        except EOFError:
+            sys.exit("没有可用的账户余额，停止启动")
+        if raw.lower() == "q":
+            sys.exit("已取消启动")
+        if not raw:
+            continue
+        try:
+            cash = float(raw.replace(",", "").replace("$", ""))
+        except ValueError:
+            cash = 0
+        if np.isfinite(cash) and cash > 0:
+            return cash, f"手动输入（账户 {account}，未验证 NT8 连接）"
+        print("请输入有效的正数金额")
 
 
 def prompt_capital_settings():
@@ -293,8 +317,13 @@ def prompt_capital_settings():
     start_balance = float(account_size)
     balance_env = os.environ.get("NT8_BALANCE", "").strip().replace(",", "").replace("$", "")
     if balance_env:
-        current_balance = float(balance_env)
-        balance_source = "环境变量 NT8_BALANCE"
+        try:
+            current_balance = float(balance_env)
+        except ValueError:
+            sys.exit("错误: NT8_BALANCE 金额格式无效")
+        balance_source = "环境变量 NT8_BALANCE（手动覆盖，未使用实时余额）"
+    elif ACTIVE_PROGRAM is FUNDEDNEXT_FLEX:
+        current_balance, balance_source = _prompt_nt8_cash(NT8_ACCOUNT)
     else:
         cash_value = read_nt8_cash_value(NT8_ACCOUNT)
         if cash_value:
@@ -303,7 +332,7 @@ def prompt_capital_settings():
         else:
             current_balance = start_balance
             balance_source = "读不到 NinjaTrader 余额，按起始资金"
-    if current_balance <= 0:
+    if not np.isfinite(current_balance) or current_balance <= 0:
         print("错误: 账户余额必须大于 0")
         sys.exit(1)
     # EOD 高水位默认取起始/当前较大者；进程内跨日会自动上移，重启后不再手输。
@@ -351,7 +380,7 @@ def prompt_capital_settings():
         )
     print(f"账户起始资金: ${start_balance:.2f}")
     print(f"账户当前金额: ${current_balance:.2f}")
-    print(f"EOD 高水位: ${high_water:.2f}")
+    print(f"按启动余额估算的 EOD 高水位: ${high_water:.2f}（历史回撤线以平台为准）")
     print(f"已有盈亏: ${current_balance - start_balance:+.2f}")
 
     if PROFIT_TARGET_PCT > 0:

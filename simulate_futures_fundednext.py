@@ -40,13 +40,15 @@
 
 运行：Windows + NinjaTrader 8（开启 ATI）+ longport_data_service.py
   启动顺序：longport_data_service.py → NinjaTrader 连好账户并开 ATI → 本程序
-  启动后自动领取一个还没被占用、且当前能读到现金的 FNFT 账户（两个窗口会各领一个）。
-  日志或 outgoing 里残留的旧账户名现金为 0，会跳过。
+  未占用且能读取正余额的 FNFT 账户只有一个时自动领取，多个时按序号或账户名选择。
+  余额由系统自带的 Windows PowerShell 通过 NinjaTrader.Client.dll 读取，失败时可回车重试或手填核实过的金额。
+  如已设置 NT8_BALANCE 则使用该手动覆盖值。非默认安装或端口可配置 NT8_CLIENT_DLL 绝对路径、NT8_ATI_PORT。
+  只读检查现金可运行 python ninjatrader_client.py --cash NT8账户名。test_nt8_ati.py 会真实下单，勿用来查余额。
   选择轮次 1=挑战，2=funded 无帽。规模默认 50K，余额读 NinjaTrader 的 Cash Value。
   仅 50K 另有 3=funded 日盈帽 $250，4=funded 日盈帽 $1,500。档位持续到进程结束，出金后不会自动调整。
   切换请在下一交易日开仓前重启选择。重启会重置本地当日盈亏和停手状态。
   MNQ 按美东日期在季月到期前 8 个自然日切下一季，启动、跨日及开仓前检查。
-  只在本地空仓时切换，旧仓沿用原合约平仓，不会自动移仓。部署时须同步更新 simulate_futures_core.py。
+  只在本地空仓时切换，旧仓沿用原合约平仓，不会自动移仓。部署时同步更新 simulate_futures_core.py、ninjatrader_client.py。
   ATI 文件写入不代表成交。启动或重启前须在 NT8 核实该账户无持仓、无未执行的挂单。
 """
 

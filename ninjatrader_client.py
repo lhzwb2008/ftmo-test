@@ -13,7 +13,7 @@ Windows 服务器上的准备工作:
 
 账户/合约配置由各 simulate_*.py 在启动时传入（一台机器可多开多个进程, 各管各的账户）:
     account       NT8 里的账户名（Accounts 标签页 Name 列, 非 Display Name）
-    instrument    NT8 格式的合约名（含到期月, 每季度换月时需手动更新!）
+    instrument    NT8 格式的合约名（含到期月，FundedNext 自动选月）
     incoming_dir  可选: incoming 文件夹路径, 默认 ~/Documents/NinjaTrader 8/incoming（同机所有程序共用同一目录）
     file_tag      可选: 写入 OIF 文件名的短标签, 多进程并行时避免文件名碰撞
 
@@ -22,10 +22,14 @@ ATI 指令格式（分号分隔, 可选字段留空但保留分号）:
     CLOSEPOSITION;<账户>;<合约>;;;;;;;;;;
     FLATTENEVERYTHING;;;;;;;;;;;;   # 危险: 平掉该 NT8 下全部账户; 多账户场景请勿使用
 """
+import json
+import math
 import os
-import re
-import time
 import platform
+import re
+import subprocess
+import sys
+import time
 
 
 class NinjaTraderError(Exception):
@@ -165,7 +169,7 @@ def discover_nt8_accounts(prefix, max_age_hours=36, root=None):
     ATI 文件接口不能列举账户。账户一连上，名字会出现在当天日志里。
     只看最近 max_age_hours 内改过的文件。正在追加的日志和 outgoing 里的旧指令
     仍会带上已经断开的账户，所以这里的结果还不是“当前在线”。
-    数据库里有全部历史账户，故意不扫。在线与否由 query_nt8_cash_values 再确认。
+    数据库里有全部历史账户，故意不扫。由 query_nt8_cash_values 再筛选可读取现金的候选。
     """
     if not prefix:
         return []
@@ -272,57 +276,133 @@ def claim_nt8_account(account):
     return path
 
 
-_NT8_DLL_CANDIDATES = (
-    r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.Client.dll",
-    r"C:\Program Files (x86)\NinjaTrader 8\bin\NinjaTrader.Client.dll",
-)
+# NinjaTrader.Client.dll 是 .NET Framework 程序集。在 64 位 Windows PowerShell
+# 中只读查询，避免在策略进程加载 CLR。脚本固定，路径和账号仅通过标准输入传递。
+_CASH_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$client = $null
+$result = @{stage='load'; cash=@{}; errors=@{}}
+try {
+    $request = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+    [void][Reflection.Assembly]::LoadFrom($request.dll)
+    $client = [NinjaTrader.Client.Client]::new()
+    $result.stage = 'connect'
+    if ($request.port -ne 36973 -and $client.SetUp('localhost', [int]$request.port) -ne 0) {
+        throw 'SetUp'
+    }
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 350 }
+        if ($client.Connected(0) -eq 0) { $result.stage = 'read'; break }
+    }
+    if ($result.stage -eq 'read') {
+        foreach ($name in $request.accounts) {
+            try {
+                $value = $client.CashValue([string]$name)
+                if ($value -eq 0) {
+                    Start-Sleep -Milliseconds 200
+                    $value = $client.CashValue([string]$name)
+                }
+                $result.cash[$name] = $value
+            } catch {
+                $result.errors[$name] = $_.Exception.GetBaseException().Message
+            }
+        }
+        $result.stage = 'ok'
+    }
+} catch {
+    $result.error = $_.Exception.GetBaseException().Message
+} finally {
+    if ($null -ne $client) {
+        try { [void]$client.TearDown() } catch { $result.teardown = $_.Exception.Message }
+    }
+}
+[Console]::WriteLine((ConvertTo-Json -InputObject $result -Depth 4 -Compress))
+"""
 
 
-def _open_nt8_client():
-    """连上 ATI 的 Client DLL。非 Windows、找不到 DLL 或 NT8 未连接时返回 None。"""
+def _cash_runtime():
     if platform.system() != "Windows":
-        return None
-    dll_path = next((path for path in _NT8_DLL_CANDIDATES if os.path.isfile(path)), None)
-    if dll_path is None:
-        return None
+        raise NinjaTraderError("NT8 余额查询须在运行 NinjaTrader 的 Windows 上执行")
+    # 32 位 Python 通过 Sysnative 启动系统自带的 64 位 Windows PowerShell。
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    system = "Sysnative" if sys.maxsize <= 2**32 else "System32"
+    powershell = os.path.join(root, system, "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(powershell):
+        raise NinjaTraderError(f"找不到 Windows PowerShell，检查 {powershell}")
+    override = os.environ.get("NT8_CLIENT_DLL", "").strip()
+    folders = (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+               r"C:\Program Files", r"C:\Program Files (x86)")
+    paths = [override] if override else [os.path.join(p, "NinjaTrader 8", "bin", "NinjaTrader.Client.dll") for p in folders if p]
+    dll = next((p for p in paths if os.path.isabs(p) and os.path.isfile(p)), None)
+    if dll is None:
+        raise NinjaTraderError("找不到 NinjaTrader.Client.dll，请检查安装目录或设置 NT8_CLIENT_DLL 为 DLL 绝对路径")
+    return powershell, dll
+
+
+def _managed_cash_values(accounts):
+    powershell, dll = _cash_runtime()
+    port = os.environ.get("NT8_ATI_PORT", "36973").strip()
+    if not re.fullmatch(r"\d{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise NinjaTraderError("NT8_ATI_PORT 必须为 1 到 65535 之间的端口号")
+    payload = json.dumps({"dll": dll, "port": int(port), "accounts": accounts}, ensure_ascii=True)
     try:
-        import ctypes
-        nt = ctypes.WinDLL(dll_path)
-        nt.Connected.argtypes = [ctypes.c_int]
-        nt.Connected.restype = ctypes.c_int
-        nt.CashValue.argtypes = [ctypes.c_char_p]
-        nt.CashValue.restype = ctypes.c_double
-        if nt.Connected(0) != 0:
-            return None
-        return nt
-    except (OSError, AttributeError):
-        return None
+        process = subprocess.run(
+            [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _CASH_SCRIPT],
+            input=payload.encode("ascii"), capture_output=True, timeout=15,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise NinjaTraderError("查询 NT8 现金超时（15 秒），请检查 NinjaTrader 和 ATI") from exc
+    except OSError as exc:
+        raise NinjaTraderError(f"无法启动 Windows PowerShell，{exc}") from exc
+    if process.returncode:
+        detail = process.stderr.decode("utf-8", errors="replace").strip()[:300]
+        raise NinjaTraderError(f"PowerShell 退出码 {process.returncode}，{detail}")
+    try:
+        result = json.loads(process.stdout)
+    except ValueError as exc:
+        raise NinjaTraderError("NT8 客户端没有返回有效的余额查询结果") from exc
+    if not isinstance(result, dict):
+        raise NinjaTraderError("NT8 余额查询返回格式异常")
+    if result.get("teardown"):
+        print(f"⚠️ NT8 查询结束时释放客户端失败，{result['teardown']}")
+    stage = result.get("stage")
+    detail = result.get("error", "")
+    if stage == "load":
+        raise NinjaTraderError(f"无法加载 NT8 .NET 客户端 {dll}，{detail}")
+    if stage == "connect":
+        raise NinjaTraderError(f"无法连接本机 ATI，请检查 NinjaTrader、AT Interface 开关和 Server port {port}。{detail}")
+    if stage != "ok" or not isinstance(result.get("cash"), dict) or not isinstance(result.get("errors"), dict):
+        raise NinjaTraderError(f"NT8 CashValue 查询失败。{detail}")
+    found = {}
+    for account in accounts:
+        if account in result["errors"]:
+            print(f"⚠️ NT8 读取 {account} 的 Cash Value 失败，{result['errors'][account]}")
+            continue
+        value = result["cash"].get(account)
+        if type(value) in (int, float) and 0 < value < sys.float_info.max and math.isfinite(value):
+            found[account] = float(value)
+    return found
 
 
 def query_nt8_cash_values(accounts):
     """读这些账户的 Cash Value。
 
-    返回 None：ATI 不可用，调用方不能据此判断账户是否在线。
-    返回 dict：查询成功，只包含现金 > 0 的账户。没连上的账户现金为 0，不会出现在结果里。
+    返回 None 表示查询不可用，返回字典时仅包含现金有效且大于零的账户。
+    部分连接不支持 CashValue，不能仅凭零值判断账户已断线。
     """
-    nt = _open_nt8_client()
-    if nt is None:
+    names = list(dict.fromkeys(name for name in accounts if name))
+    if not names:
+        return {}
+    try:
+        return _managed_cash_values(names)
+    except NinjaTraderError as exc:
+        print(f"⚠️ NT8 余额查询不可用，{exc}")
         return None
-    found = {}
-    for account in accounts:
-        if not account:
-            continue
-        try:
-            value = float(nt.CashValue(str(account).encode("ascii")))
-        except (OSError, AttributeError, ValueError, UnicodeEncodeError):
-            continue
-        if value > 0:
-            found[account] = value
-    return found
 
 
 def split_live_accounts(found, cash):
-    """cash 来自 query_nt8_cash_values。返回 (在线且现金>0 的名字, 已跳过的名字)。"""
+    """cash 来自 query_nt8_cash_values。返回 (可读正余额的名字, 已跳过的名字)。"""
     if not cash:
         return [], list(found)
     live = [name for name in found if cash.get(name, 0) > 0]
@@ -335,9 +415,9 @@ def read_nt8_cash_value(account):
     if not account:
         return None
     cash = query_nt8_cash_values([account])
-    if not cash:
-        return None
-    return cash.get(account)
+    if cash is not None and account not in cash:
+        print(f"⚠️ 本机 ATI 已连接，但 {account} 没有有效的正数 Cash Value。请核对账户名、账户连接和现金列。")
+    return cash.get(account) if cash else None
 
 
 def _format_account_cash(name, cash):
@@ -348,7 +428,8 @@ def _format_account_cash(name, cash):
 
 
 def choose_nt8_account(prefix):
-    """有账户前缀时，从日志里的名字中领一个当前有现金、且没被占用的账户。领不到再手填。"""
+    """仅一张空闲账户时自动选择。多张可选时让用户区分挑战和 funded，保留手填入口。"""
+    choices = {}
     if prefix:
         found = discover_nt8_accounts(prefix)
         if not found:
@@ -362,43 +443,44 @@ def choose_nt8_account(prefix):
             else:
                 live, skipped = split_live_accounts(found, cash)
                 if skipped:
-                    print("这些账户在最近日志里出现过，但当前现金为 0（未连接），已跳过: " + "、".join(skipped))
+                    print("未读到有效现金，跳过自动选择: " + "、".join(skipped))
                 if not live:
-                    print("日志里的 %s 账户当前都没连上，改为手动输入。" % prefix)
+                    print("日志中的账户均无有效现金，改为手动输入。")
                 else:
-                    free = [name for name in live if not _locked_by_other(name)]
-                    busy = [(name, _locked_by_other(name)) for name in live if _locked_by_other(name)]
-                    if free:
+                    locks = {name: _locked_by_other(name) for name in live}
+                    free = [name for name, pid in locks.items() if not pid]
+                    for name, pid in locks.items():
+                        if pid:
+                            print(f"已在跑、跳过: {name}（pid {pid}）")
+                    if len(free) == 1:
                         chosen = free[0]
-                        others = "、".join(_format_account_cash(name, cash) for name in free[1:])
-                        print(
-                            "从 NinjaTrader 读到 %d 个在线 %s 账户，本窗口自动使用 %s"
-                            % (len(live), prefix, _format_account_cash(chosen, cash))
-                        )
-                        if others:
-                            print("再开一个窗口会自动用剩下的: " + others)
-                        if busy:
-                            print("已在跑、跳过: " + "、".join("%s（pid %s）" % (name, pid) for name, pid in busy))
+                        print("本窗口自动使用 " + _format_account_cash(chosen, cash))
                         claim_nt8_account(chosen)
                         return chosen
-                    print("在线账户都已有程序在跑: " + "、".join(
-                        "%s（pid %s）" % (name, pid) for name, pid in busy))
+                    choices = {str(i): name for i, name in enumerate(free, 1)}
+                    for number, name in choices.items():
+                        print(f"  {number}. {_format_account_cash(name, cash)}")
 
     while True:
         try:
-            account = input("请输入 NT8 账户名（Accounts 标签页 Name 列）: ").strip()
+            prompt = "请选择账户序号或输入完整 NT8 账户名: " if choices else "请输入 NT8 账户名（Accounts 标签页 Name 列）: "
+            account = input(prompt).strip()
         except EOFError:
             raise NinjaTraderError("无法读取输入")
-        if not account:
-            print("错误: 账户名不能为空")
+        if choices and account.isdecimal():
+            if account not in choices:
+                print("错误: 账户序号无效")
+                continue
+            account = choices[account]
+        if not account or any(c in account for c in ";\r\n\x00"):
+            print("错误: 账户名为空或包含无效分隔符")
             continue
         if prefix and not account.upper().startswith(prefix.upper()):
             confirm = input("警告: 该账户名不以 %s 开头。仍要继续? (yes/no): " % prefix).strip().lower()
             if confirm not in ("y", "yes"):
                 continue
-        cash = query_nt8_cash_values([account])
-        if cash is not None and account not in cash:
-            confirm = input("警告: 读不到 %s 的现金，NinjaTrader 里可能没连这个账户。仍要继续? (yes/no): " % account).strip().lower()
+        if account not in choices.values() and read_nt8_cash_value(account) is None:
+            confirm = input("请先核实 NT8 中 %s 的账户连接和 ATI 开关。确认使用该账户? (yes/no): " % account).strip().lower()
             if confirm not in ("y", "yes"):
                 continue
         other = _locked_by_other(account)
@@ -413,7 +495,7 @@ def create_client_or_none(account, instrument, incoming_dir=None, file_tag=None,
     """尝试创建客户端; 缺少配置或 incoming 目录不可用时返回 None(仅记录信号模式)。"""
     try:
         client = NinjaTraderClient(account, instrument, incoming_dir, file_tag=file_tag)
-        logger_print(f"NinjaTrader ATI 已就绪: 账户={client.account}, 合约={client.instrument}, tag={client.file_tag}")
+        logger_print(f"NT8 ATI 指令目录已找到（未验证下单或成交）: 账户={client.account}, 合约={client.instrument}, tag={client.file_tag}")
         logger_print(f"OIF 指令目录: {os.path.abspath(client.incoming_dir)}")
         logger_print("⚠️ 请确认 NT8 客户端已登录且 ATI 开关已启用, 否则指令文件不会被执行")
         return client
@@ -421,3 +503,14 @@ def create_client_or_none(account, instrument, incoming_dir=None, file_tag=None,
         logger_print(f"⚠️ NinjaTrader 客户端未启用: {e}")
         logger_print("⚠️ 将以【仅记录信号】模式运行（信号写入 SQLite 与日志，不实际下单）")
         return None
+
+
+if __name__ == "__main__":
+    # 只查现金，不领账户、不改数据库、不写 OIF，可与正在运行的策略分别使用。
+    if len(sys.argv) != 3 or sys.argv[1] != "--cash" or not sys.argv[2].strip():
+        sys.exit("只读查询用法: python ninjatrader_client.py --cash NT8账户名")
+    name = sys.argv[2].strip()
+    amount = read_nt8_cash_value(name)
+    if amount is None:
+        sys.exit(1)
+    print(f"NT8 Cash Value 查询成功，{name} 现金 ${amount:,.2f}")
