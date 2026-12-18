@@ -12,7 +12,9 @@ NinjaTrader 8 ATI 链路实时验证脚本（在 Windows 服务器上运行）
 import sys
 
 from ninjatrader_client import NinjaTraderError, choose_nt8_account, create_client_or_none
-from simulate_futures_core import NT8_INSTRUMENT, NT8_INCOMING_DIR
+from simulate_futures_core import (
+    FUNDEDNEXT_FLEX, NT8_INCOMING_DIR, NT8_INSTRUMENT, get_us_eastern_time, nt8_instrument_for_date,
+)
 
 
 def main():
@@ -20,12 +22,15 @@ def main():
     print("NinjaTrader 8 ATI 链路验证")
     print("=" * 60)
     try:
-        account = choose_nt8_account("FNFT")
+        account = choose_nt8_account(FUNDEDNEXT_FLEX.account_prefix)
     except NinjaTraderError as exc:
         print(f"错误: {exc}")
         sys.exit(1)
-    print(f"合约: {NT8_INSTRUMENT}（取自 simulate_futures_core.py）")
-    client = create_client_or_none(account, NT8_INSTRUMENT, NT8_INCOMING_DIR)
+    instrument = NT8_INSTRUMENT
+    if account.upper().startswith(FUNDEDNEXT_FLEX.account_prefix):
+        instrument = nt8_instrument_for_date(FUNDEDNEXT_FLEX, get_us_eastern_time().date())
+    print(f"合约: {instrument}（取自 simulate_futures_core.py）")
+    client = create_client_or_none(account, instrument, NT8_INCOMING_DIR)
     if client is None:
         print("客户端初始化失败, 请检查上方错误信息")
         sys.exit(1)

@@ -1,5 +1,6 @@
 import pandas as pd
 from datetime import datetime, time, timedelta, date as date_type
+from dateutil.easter import easter
 import time as time_module
 import os
 import sys
@@ -51,6 +52,7 @@ class FuturesProgram:
     rules: dict
     consistency_pct: float = 0.40
     drawdown_lock_buffer: float = 100.0
+    auto_roll_mnq: bool = False
 
 
 FUNDEDNEXT_FLEX = FuturesProgram(
@@ -58,6 +60,7 @@ FUNDEDNEXT_FLEX = FuturesProgram(
     display_name="FundedNext Futures",
     model_name="Flex",
     account_prefix="FNFT",
+    auto_roll_mnq=True,
     rules={
         50_000: AccountRule(50_000, 2_500, 1_500, 30, 2, eval_contracts=2, funded_contracts=2, eval_daily_profit_cap=900),
         100_000: AccountRule(100_000, 5_000, 2_500, 50, 3, eval_contracts=3, funded_contracts=3),
@@ -116,9 +119,10 @@ HISTORICAL_BEST_DAY_PROFIT = 0.0
 # 信号计算品种（行情来自 longport_data_service 缓存, QQQ 与 NQ 高度同步）
 SYMBOL = os.environ.get('SYMBOL', 'QQQ.US')
 
-# NinjaTrader 8 ATI（账户在启动时交互输入; 合约写在此处, 换月时改）
+# NinjaTrader 8 ATI（账户在启动时交互输入）
 NT8_ACCOUNT = ""  # 启动时交互输入: NT8 Accounts 标签页 Name 列（非 Display Name）
-NT8_INSTRUMENT = "MNQ 12-26"  # ⚠️ 每季度换月手动更新（3/6/9/12 月；12-26 于 2026-12-18 到期，约 12-10 前改 MNQ 03-27）
+NT8_INSTRUMENT = "MNQ 12-26"  # 仅 Lucid 手动换月，FundedNext 不读取此值
+MNQ_ROLL_DAYS_BEFORE_EXPIRY = 8  # FundedNext 与 IBKR 一样按自然日提前换月
 NT8_INCOMING_DIR = None  # None = 默认 ~/Documents/NinjaTrader 8/incoming
 INSTANCE_TAG = None  # 由账户名自动生成, 用于日志/DB/OIF 隔离
 
@@ -138,7 +142,7 @@ TP_BUFFER_PCT = 0.005      # 止盈余量比例（按起始资金 0.5% 上调止
 # 止盈止损设置（金额）——启动时按上述比例自动计算，请勿手动修改
 MAX_PROFIT_AMOUNT = -1  # 止盈目标金额（自动计算；负数表示未初始化/禁用）
 MAX_DAILY_LOSS_AMOUNT = -1  # 日内止损: 仅镜像平台软性日亏（AccountRule *_daily_loss_limit），策略本身不加日损
-MAX_DAILY_PROFIT_AMOUNT = -1  # 单日盈利帽: 仅挑战阶段（AccountRule.eval_daily_profit_cap），启动时按轮次设置
+MAX_DAILY_PROFIT_AMOUNT = -1  # 单日盈利帽，按启动时的轮次和档位设置
 
 # 交易时间设置（写死; 多开时各进程策略相同, 靠不同 NT8 账户隔离）
 TRADING_START_TIME = (9, 40)  # 交易开始时间：9点40分
@@ -172,7 +176,7 @@ EOD_HIGH_WATER = None  # EOD 追踪高水位（每日收盘后用账户净值更
 
 # 止盈止损状态标志
 DAILY_STOP_TRIGGERED = False  # 当日是否触发了平台日亏（触发后当日不再开仓）
-DAILY_PROFIT_CAP_TRIGGERED = False  # 当日是否触发了挑战期单日盈利帽（触发后当日不再开仓）
+DAILY_PROFIT_CAP_TRIGGERED = False  # 当日是否触发了单日盈利帽（触发后当日不再开仓）
 PROFIT_TARGET_TRIGGERED = False  # 挑战止盈是否触发；触发后永久停止开仓，需重启并切换 funded
 DAILY_LOSS_MONITOR_ACTIVE = False  # 风控监控线程是否激活
 FORCE_CLOSE_POSITION = False  # 强制平仓标志（监控线程设置）
@@ -245,7 +249,7 @@ def prompt_instance_identity():
 
 
 def prompt_capital_settings():
-    """规模默认 50K，余额读 NinjaTrader。轮次每次启动自己选：1=挑战，2=funded。"""
+    """规模默认 50K，余额读 NinjaTrader。不能通过余额判断是否已经出金。"""
     global ACCOUNT_START_BALANCE, INITIAL_CAPITAL, MAX_PROFIT_AMOUNT
     global PROFIT_TARGET_PCT, EOD_HIGH_WATER, MAX_CONTRACTS
     global MAX_LOSS_AMOUNT, ACTIVE_RULE, CURRENT_PHASE, COMPLETED_TRADING_DAYS
@@ -265,19 +269,25 @@ def prompt_capital_settings():
         print(f"错误: {ACTIVE_PROGRAM.model_name} 不支持规模 {account_size}")
         sys.exit(1)
 
+    # 旧的 1/2 输入保持原义。仅 Flex 50K 提供可选的 funded 日盈帽，每次启动独立选择。
+    caps = {"2": 0}
+    prompt = "请选择轮次（1=挑战 / 2=funded）: "
+    if ACTIVE_PROGRAM is FUNDEDNEXT_FLEX and account_size == 50_000:
+        caps.update({"3": 250, "4": 1500})
+        prompt = "请选择轮次（1=挑战 / 2=funded 无帽 / 3=funded 日盈帽 $250 / 4=funded 日盈帽 $1500）: "
     while True:
         try:
-            choice = input("请选择轮次（1=挑战 / 2=funded）: ").strip()
+            choice = input(prompt).strip()
         except EOFError:
             print("错误: 无法读取输入，程序退出")
             sys.exit(1)
         if choice == "1":
             phase = "1"
             break
-        if choice == "2":
+        if choice in caps:
             phase = "funded"
             break
-        print("错误: 请输入 1 或 2")
+        print("错误: 请输入菜单中的数字")
     phase_source = "启动时选择"
 
     start_balance = float(account_size)
@@ -317,7 +327,7 @@ def prompt_capital_settings():
     PROFIT_TARGET_PCT = ACTIVE_RULE.profit_target / start_balance if phase == "1" else -1
     daily_loss_limit = ACTIVE_RULE.eval_daily_loss_limit if phase == "1" else ACTIVE_RULE.funded_daily_loss_limit
     MAX_DAILY_LOSS_AMOUNT = daily_loss_limit if daily_loss_limit > 0 else -1
-    daily_profit_cap = ACTIVE_RULE.eval_daily_profit_cap if phase == "1" else 0.0
+    daily_profit_cap = ACTIVE_RULE.eval_daily_profit_cap if phase == "1" else caps[choice]
     MAX_DAILY_PROFIT_AMOUNT = daily_profit_cap if daily_profit_cap > 0 else -1
 
     phase_label = {"1": f"挑战阶段({ACTIVE_PROGRAM.model_name})", "funded": "Funded(已通过)"}[phase]
@@ -356,7 +366,10 @@ def prompt_capital_settings():
             sys.exit(0)
     else:
         MAX_PROFIT_AMOUNT = -1
-        print("账户止盈: 已禁用（Funded 账户无利润目标）")
+        print("累计止盈: 已禁用（Funded 账户无利润目标）")
+        if MAX_DAILY_PROFIT_AMOUNT > 0:
+            print(f"Funded 日盈帽 ${MAX_DAILY_PROFIT_AMOUNT:.0f}，按 QQQ 估算当日毛利含浮盈。出金后不会自动换档。")
+            print("请在当日开仓前启动。重启会重置本地当日盈亏及停手状态。")
 
     # Flex 仅 EOD 回撤、无 DLL：不在 simulate 侧做回撤保险丝，爆仓交给平台。
     print("ℹ️ 追踪回撤保险丝: 已禁用（EOD 规则交由平台处理）")
@@ -496,6 +509,38 @@ def get_us_eastern_time():
     # 正常模式或调试时间格式错误时返回当前时间
     eastern = pytz.timezone('US/Eastern')
     return datetime.now(eastern)
+
+
+def mnq_quarterly_expiry(year, month):
+    """季月第三个周五。遇耶稣受难日、六月节或其周五补休，保守按周四到期。"""
+    day = date_type(year, month, 15)
+    friday = day + timedelta(days=(4 - day.weekday()) % 7)
+    good_friday = month == 3 and friday == easter(year) - timedelta(days=2)
+    juneteenth = year >= 2022 and month == 6 and friday.day in (18, 19)
+    return friday - timedelta(days=1) if good_friday or juneteenth else friday
+
+
+def nt8_instrument_for_date(program, trading_date):
+    """按策略的美东交易日选下单月份，进入换月窗口当天即使用下一季。"""
+    if not program.auto_roll_mnq:
+        return NT8_INSTRUMENT
+    cutoff = trading_date + timedelta(days=MNQ_ROLL_DAYS_BEFORE_EXPIRY)
+    for year in (trading_date.year, trading_date.year + 1):
+        for month in (3, 6, 9, 12):
+            if mnq_quarterly_expiry(year, month) > cutoff:
+                return f"MNQ {month:02d}-{year % 100:02d}"
+    raise ValueError("未找到可交易的 MNQ 季月，请检查换月参数")
+
+
+def refresh_nt8_contract(trading_date, position_quantity):
+    """只更新本地空仓实例。持仓期间 CLOSEPOSITION 必须始终使用开仓时的合约。"""
+    if not ACTIVE_PROGRAM.auto_roll_mnq or NT8_CLIENT is None or position_quantity != 0:
+        return
+    target = nt8_instrument_for_date(ACTIVE_PROGRAM, trading_date)
+    if target != NT8_CLIENT.instrument:
+        print(f"[{trading_date} ET] NT8 空仓自动换月: {NT8_CLIENT.instrument} → {target} 账户={NT8_CLIENT.account}")
+        NT8_CLIENT.instrument = target
+
 
 def get_account_balance():
     """模拟模式：不需要获取实际账户余额"""
@@ -843,7 +888,7 @@ def submit_order(symbol, side, quantity, order_type="MO", price=None, outside_rt
     try:
         if is_close:
             oif_name, _ = NT8_CLIENT.close_all()
-            print(f"[{ts}] NT8 平仓指令已写入: CLOSEPOSITION 账户={NT8_CLIENT.account} ({oif_name})")
+            print(f"[{ts}] NT8 平仓指令已写入: CLOSEPOSITION {NT8_CLIENT.instrument} 账户={NT8_CLIENT.account} ({oif_name})")
             return oif_name
         else:
             if quantity <= 0:
@@ -858,12 +903,18 @@ def submit_order(symbol, side, quantity, order_type="MO", price=None, outside_rt
             # 多账户并行时禁止 FLATTENEVERYTHING（会误伤其他账户）; 仅重试本账户 CLOSEPOSITION
             try:
                 oif_name, _ = NT8_CLIENT.close_all()
-                print(f"[{ts}] ⚠️ 平仓指令首次失败后已重试 CLOSEPOSITION 账户={NT8_CLIENT.account} ({oif_name})")
+                print(f"[{ts}] ⚠️ 平仓指令首次失败后已重试 CLOSEPOSITION {NT8_CLIENT.instrument} 账户={NT8_CLIENT.account} ({oif_name})")
                 return oif_name
             except Exception as e2:
                 print(f"[{ts}] ❌❌❌ CLOSEPOSITION 重试仍失败: {str(e2)}")
                 print(f"[{ts}] ❌❌❌ 严重: 平仓指令未能送达 NT8, 真实持仓可能仍然敞口, 请立即人工到 NT8 平仓!!!")
                 print(f"[{ts}] ❌❌❌ 未使用 FLATTENEVERYTHING（多账户模式下会误平其他账户）")
+        if ACTIVE_PROGRAM.auto_roll_mnq:
+            # 指令状态不明时禁止按成功记账，否则旧月持仓可能被误判为空仓。
+            raise NinjaTraderError(
+                f"停止本实例，{NT8_CLIENT.account} {NT8_CLIENT.instrument} 指令写入失败。"
+                "请立即在 NT8 核查持仓和挂单，确认空仓后再重启。"
+            ) from e
         return "ATI_ERROR"
 
 def check_exit_conditions(df, position_quantity, current_stop):
@@ -1030,12 +1081,12 @@ def daily_loss_monitor_thread(symbol, position_data):
                             f"{days_at_check}/{ACTIVE_RULE.minimum_trading_days}"
                         )
 
-                # ===== 挑战期单日盈利帽 / 平台软性日亏：触及即平仓，当日不再开仓 =====
+                # ===== 单日盈利帽 / 平台软性日亏：触及即平仓，当日不再开仓 =====
                 if not (DAILY_PROFIT_CAP_TRIGGERED or DAILY_STOP_TRIGGERED):
                     if MAX_DAILY_PROFIT_AMOUNT > 0 and current_daily_pnl >= MAX_DAILY_PROFIT_AMOUNT:
                         print(
                             f"\n[{now.strftime('%Y-%m-%d %H:%M:%S')}] !!!!! [监控线程] 当日盈亏 ${current_daily_pnl:+.2f}"
-                            f" 达到挑战期单日盈利帽 ${MAX_DAILY_PROFIT_AMOUNT:.0f}，平仓并停手到次日 !!!!!"
+                            f" 达到单日盈利帽 ${MAX_DAILY_PROFIT_AMOUNT:.0f}，平仓并停手到次日 !!!!!"
                         )
                         with pnl_lock:
                             FORCE_CLOSE_POSITION = True
@@ -1338,6 +1389,10 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
             time_module.sleep(wait_seconds)
             continue
             
+        # 长期运行时按美东交易日重新选月，跨日仍持仓时保留原月份。
+        if current_date != last_date:
+            refresh_nt8_contract(current_date, position_quantity)
+
         # 检查是否是新交易日，如果是则重置今日开仓计数
         if last_date is not None and current_date != last_date:
             positions_opened_today = 0
@@ -2018,6 +2073,8 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
                     reduced = max(1, int(contract_qty * size_mult))
                     print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 开盘冷清减仓: {contract_qty} → {reduced} 张（系数 {size_mult}）")
                     contract_qty = reduced
+                # 若换月日首次检查时仍持旧仓，在平仓后的下一次开仓前补切。
+                refresh_nt8_contract(current_date, position_quantity)
                 order_id = submit_order(symbol, side, contract_qty, outside_rth=outside_rth_setting)
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 信号已发送，ID: {order_id}")
                 
@@ -2102,6 +2159,9 @@ def run_trading_strategy(symbol=SYMBOL, check_interval_minutes=CHECK_INTERVAL_MI
             next_check_time += timedelta(days=1)
         
         sleep_seconds = (next_check_time - now).total_seconds()
+        if CURRENT_PHASE == "funded" and MAX_DAILY_PROFIT_AMOUNT > 0 and position_quantity:
+            # 与非信号时段的轮询上限一致，避免刚开仓后连续几分钟无法处理止盈标志。
+            sleep_seconds = min(sleep_seconds, 60)
         if sleep_seconds > 0:
             if LOG_VERBOSE:
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] 等待 {sleep_seconds:.1f} 秒到下一个精确检查时间 {next_check_time.strftime('%H:%M:%S')}")
@@ -2140,7 +2200,8 @@ def run_application(program):
     print("时间:", get_us_eastern_time().strftime("%Y-%m-%d %H:%M:%S"), "(美东时间)")
     print(f"实例 tag: {INSTANCE_TAG}")
     print(f"NT8 账户: {NT8_ACCOUNT}")
-    print(f"NT8 合约: {NT8_INSTRUMENT}")
+    instrument = nt8_instrument_for_date(ACTIVE_PROGRAM, get_us_eastern_time().date())
+    print(f"NT8 合约: {instrument}")
     print(f"日志文件: {os.path.abspath(LOG_FILE)}")
     print(f"信号数据库: {os.path.abspath(DB_PATH)}")
     print(f"行情缓存数据库(共用): {os.path.abspath(MARKET_DATA_DB_PATH)}")
@@ -2161,7 +2222,7 @@ def run_application(program):
     else:
         print("日内止损: 已禁用（当前模型无 DLL）")
     if MAX_DAILY_PROFIT_AMOUNT > 0:
-        print(f"单日盈利帽: ${MAX_DAILY_PROFIT_AMOUNT:.0f}（仅挑战期，含浮盈，触及平仓停手到次日）")
+        print(f"单日盈利帽: ${MAX_DAILY_PROFIT_AMOUNT:.0f}（含浮盈，触及平仓停手到次日）")
     print(f"交易时间: {TRADING_START_TIME[0]:02d}:{TRADING_START_TIME[1]:02d} - {TRADING_END_TIME[0]:02d}:{TRADING_END_TIME[1]:02d}")
     print(f"检查间隔: {CHECK_INTERVAL_MINUTES} 分钟")
     print(f"每日最大开仓: {MAX_POSITIONS_PER_DAY} 次")
@@ -2198,11 +2259,14 @@ def run_application(program):
 
     print("\n--- NinjaTrader ATI 连接 ---")
     NT8_CLIENT = create_client_or_none(
-        NT8_ACCOUNT, NT8_INSTRUMENT, NT8_INCOMING_DIR, file_tag=INSTANCE_TAG
+        NT8_ACCOUNT, instrument, NT8_INCOMING_DIR, file_tag=INSTANCE_TAG
     )
     if NT8_CLIENT is not None:
         print("⚠️ 提醒: ATI 文件接口无法查询持仓, 本程序假设启动时该账户无持仓; 若 NT8 中已有持仓请先手动平掉")
-        print("⚠️ 提醒: 每季度合约换月时, 请更新本文件顶部的 NT8_INSTRUMENT (如 MNQ 09-26 → MNQ 12-26)")
+        if ACTIVE_PROGRAM.auto_roll_mnq:
+            print(f"MNQ 按美东日期在到期前 {MNQ_ROLL_DAYS_BEFORE_EXPIRY} 个自然日自动换月，仅本地空仓时切换，不移仓。")
+        else:
+            print("⚠️ 提醒: 每季度合约换月时, 请更新本文件顶部的 NT8_INSTRUMENT")
         print("⚠️ 提醒: 多账户并行时仅对本账户发 CLOSEPOSITION, 不会使用 FLATTENEVERYTHING")
 
     run_trading_strategy(
